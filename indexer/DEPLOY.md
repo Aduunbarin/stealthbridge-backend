@@ -2,7 +2,32 @@
 
 The private payment client rebuilds pool history on each device from Stellar RPC `getEvents`. Public RPC keeps about 7 days of events. Upstream's Testnet pools, association sets and key registry were deployed at ledger 6008353 and left the public RPC window on 2026-12-07, so a new device cannot catch up from RPC alone. The app then shows "the history service isn't available" (`HISTORY_UNAVAILABLE`) and sends nothing.
 
-This directory runs the fix:
+## Production: Vercel + Neon (owner decision D2)
+
+The production history service runs inside this repo's Vercel project and its Neon database. No separate server.
+
+| Route | Function | What it does |
+| --- | --- | --- |
+| `POST /v1/history` | `api/history.mjs` | The SPP bootnode JSON-RPC (`getEvents`, `getLatestLedger`) exactly as upstream's bootnode at `95f1e45` serves it: pages archived events up to 5 days before the archive tip, then answers `-32002` so the client continues on its RPC from `fromLedger`; `-32004` while not ready. Reads Neon only, no request logging, `Cache-Control: no-store`, CORS for the app. This is `NEXT_PUBLIC_STEALTHBRIDGE_BOOTNODE_URL=https://stealthbridge-backend.vercel.app/v1/history`. |
+| `GET /v1/history/health` | `api/history-health.mjs` | `{ready, archivedTip, rpcOldest, lagLedgers}`. No addresses. |
+| `GET/POST /v1/history/archive` | `api/history-archive.mjs` | One archive pass (`Authorization: Bearer $CRON_SECRET`, up to ~230 s): from the checkpoint, ledgers older than the RPC window (plus 1 h) from the public ledger data lake (`lake-rpc/lake.mjs`), newer ones from RPC `getEvents`. Idempotent and resumable; never advances past a ledger it has not fully stored. |
+
+- **Schedule:** Vercel Cron calls the archive daily (Hobby allows no more); the `History archive` GitHub workflow calls it hourly and can be dispatched with `runs: N` to finish a backfill.
+- **Contracts:** the enabled pools, ASP membership and key registry of `bootnode/deployments.testnet.json`, from the earliest pool's deployment ledger (upstream's `min_deployment_ledger`). A changed set gets a new archive namespace and refills from that ledger.
+- **Tables:** `history_archive_events`, `history_archive_state` (migration `202612130001`). Everything in them is public chain data and reproducible from the chain.
+- **Staleness guard:** if the archive falls more than ~47 h behind, `getEvents` answers `-32004` instead of handing off at a ledger the RPC may already have dropped.
+- **Privacy:** the functions keep no logs of requests or client addresses. Vercel's platform sees client IPs, as any host would.
+- **New pools:** update `bootnode/deployments.testnet.json` (and the app's manifest) and deploy; the next passes fill the new set.
+- **Tests:** `npm ci && npm run test:history` (repo root).
+
+### Verified (2026-12-13, Testnet)
+
+- First backfill on Vercel (iad1): pass 1 read 81,984 lake ledgers in 230 s (356 ledgers/s); pass 2 read the remaining 21,869 lake ledgers and the RPC window in 62 s and reported `{"ready":true,"archivedTip":6232457,"rpcOldest":6111498,"lagLedgers":0}`. 126 events from ledger 6008353 (ASP membership: none, as expected). An hourly pass afterwards is a few RPC calls.
+- A fresh browser profile on a local production build, with the bootnode URL on a local server running the same protocol code over a copy of the live archive's rows: synced 118 events, was handed off at `fromLedger` 6146057, passed the client's on-chain history check and shielded 1 USDC (`6a7701517050c66994f4e50b7a272842e84b32ca7f49a64f69eebb90c3183da2`); a second fresh profile (the recipient) listed its 6 received private payments. This machine cannot reach `*.vercel.app` directly, so the browser could not call the live route itself; its responses and CORS headers were checked through the Vercel fetch tool and from GitHub Actions.
+
+## Self-hosting (fintechs, or another network)
+
+The Docker setup below runs upstream's own bootnode instead. It stays the option for anyone who wants to run the history service themselves.
 
 | Part | What it is | State |
 | --- | --- | --- |
@@ -12,7 +37,7 @@ This directory runs the fix:
 
 Everything here is public chain data. No keys, notes or user data. The bootnode sees client IPs and request timing (upstream's trust notes: `docs/src/bootnode.md` at the pinned commit).
 
-## Verified (2026-12-08, local, Testnet)
+### Verified (2026-12-08, local, Testnet)
 
 The bootnode built from `95f1e45`, with lake-rpc as its upstream and a throwaway Postgres, archived from ledger 6008353 to the tip and reported `/healthz` ok. The app built with `NEXT_PUBLIC_STEALTHBRIDGE_BOOTNODE_URL` pointing at it, in fresh browser profiles (real xBull and Varial extensions):
 
@@ -21,7 +46,7 @@ The bootnode built from `95f1e45`, with lake-rpc as its upstream and a throwaway
 
 The upstream ASP membership contract has no events after its deployment ledger (its instance storage last changed at 6008347), so an archive without ASP events is correct for this deployment.
 
-## Go live
+### Go live (self-hosted)
 
 1. Create the host (recommendation below) and point a DNS name at it, e.g. `history.stealthbridge.…`.
 2. On the host, from this directory:
@@ -43,7 +68,7 @@ The upstream ASP membership contract has no events after its deployment ledger (
    Until the archive is ready, `getEvents` answers `-32004` (not ready) and clients retry.
 4. Set `NEXT_PUBLIC_STEALTHBRIDGE_BOOTNODE_URL=https://history.example.org` on the frontend's Vercel project (all environments) and redeploy. The RPC stays primary; the client reads the bootnode only for ledgers the RPC no longer holds.
 
-## Operations
+### Operations
 
 - **Health:** `GET /healthz` on the bootnode; lake-rpc has `GET /healthz` and a container `HEALTHCHECK`.
 - **Persistence:** Postgres on a named volume. Losing it costs a re-fill from the lake, not data: everything is reproducible from the chain.
@@ -51,7 +76,7 @@ The upstream ASP membership contract has no events after its deployment ledger (
 - **Upstream upgrade:** change `SPP_COMMIT` in `bootnode/Dockerfile` together with the privacy lock in `stealthbridge-contracts`.
 - **Testnet reset:** the lake path names the network era (`testnet/2025-12-18`). After a reset, update `LAKE_URL`, `LAKE_FLOOR` and the manifest.
 
-## Host comparison (prices checked 2026-12-07)
+### Host comparison (prices checked 2026-12-07)
 
 The bootnode needs a few hundred MB of RAM, a small Postgres (well under 5 GB for Testnet), and ideally inbound :443 to itself, because upstream's production mode does its own TLS (ACME) and its rate limiter keys on the client IP. Plain HTTP is allowed only in upstream's dev mode.
 
@@ -63,6 +88,6 @@ The bootnode needs a few hundred MB of RAM, a small Postgres (well under 5 GB fo
 | Ops effort | most: OS updates, Docker, firewall, restarts by compose | medium: `fly.toml`s, two or three machines, volume snapshots | least, but fights the TLS model above |
 | Caveat | Hetzner restricts new cloud servers for some new accounts (status notice since 2026-06-26); another provider works the same | pricing changed 2026-10-01 | Hobby plan: 2 custom domains per service |
 
-**Recommendation: a small VPS running this compose file.** It matches how upstream ships the bootnode (Docker or systemd with its own ACME), costs the least, and its state is disposable (rebuildable from the lake), which takes the sting out of self-managed storage. Fly.io is the alternative if the owner prefers not to manage a server. Railway is not recommended for this service.
+**Recommendation for self-hosting: a small VPS running this compose file.** It matches how upstream ships the bootnode (Docker or systemd with its own ACME), costs the least, and its state is disposable (rebuildable from the lake), which takes the sting out of self-managed storage. Fly.io is the alternative if the owner prefers not to manage a server. Railway is not recommended for this service.
 
 Sources: [Fly.io pricing](https://fly.io/docs/about/pricing/), [Fly.io 2026 pricing update](https://fly.io/pricing-update/), [Railway TCP proxy](https://docs.railway.com/networking/tcp-proxy), [Railway domains](https://docs.railway.com/networking/domains/working-with-domains), [Railway pricing](https://railway.com/pricing), [Hetzner 2026 price changes (Northflank)](https://northflank.com/blog/hetzner-cloud-server-price-increases).
