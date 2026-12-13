@@ -1,5 +1,25 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/history.mjs": {
+      "maxDuration": 30,
+      "includeFiles": "{indexer/bootnode/deployments.testnet.json,indexer/lake-rpc/lake.mjs}"
+    },
+    "api/history-health.mjs": {
+      "maxDuration": 15,
+      "includeFiles": "{indexer/bootnode/deployments.testnet.json,indexer/lake-rpc/lake.mjs}"
+    },
+    "api/history-archive.mjs": {
+      "maxDuration": 300,
+      "includeFiles": "{indexer/bootnode/deployments.testnet.json,indexer/lake-rpc/lake.mjs}"
+    }
+  },
+  "crons": [
+    {
+      "path": "/v1/history/archive",
+      "schedule": "17 4 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/__runtime_node_probe",
@@ -8,6 +28,18 @@
     {
       "source": "/__runtime_probe",
       "destination": "/api/runtime-probe"
+    },
+    {
+      "source": "/v1/history/health",
+      "destination": "/api/history-health"
+    },
+    {
+      "source": "/v1/history/archive",
+      "destination": "/api/history-archive"
+    },
+    {
+      "source": "/v1/history",
+      "destination": "/api/history"
     },
     {
       "source": "/(.*)",

@@ -11,10 +11,18 @@ SPEC = (ROOT / "api/openapi.yaml").read_text()
 
 class ReadOnlyOpenApiTests(unittest.TestCase):
     def test_published_spec_is_read_only(self):
-        self.assertEqual(verify(SPEC), 7)
+        self.assertEqual(verify(SPEC), 9)
 
     def test_a_write_method_is_rejected(self):
         bad = SPEC.replace("  /v1/network:\n    get:", "  /v1/network:\n    post:", 1)
+        with self.assertRaisesRegex(ValueError, "unexpected method"):
+            verify(bad)
+
+    def test_only_the_history_rpc_may_post(self):
+        bad = SPEC.replace("  /v1/history/health:\n    get:", "  /v1/history/health:\n    post:", 1)
+        with self.assertRaisesRegex(ValueError, "unexpected method"):
+            verify(bad)
+        bad = SPEC.replace("  /v1/history:\n    post:", "  /v1/history:\n    get:", 1)
         with self.assertRaisesRegex(ValueError, "unexpected method"):
             verify(bad)
 

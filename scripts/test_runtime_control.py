@@ -16,6 +16,18 @@ class RuntimeControlTests(unittest.TestCase):
             "source":"/__runtime_probe","destination":"/api/runtime-probe"})
         self.assertEqual(rewrites[-1],{
             "source":"/(.*)","destination":"/api/axum"})
+    def test_history_routes_precede_axum_catch_all(self):
+        config=json.loads((ROOT/"vercel.json").read_text())
+        rewrites=config["rewrites"]
+        history=[r for r in rewrites if r["source"].startswith("/v1/history")]
+        self.assertEqual(history,[
+            {"source":"/v1/history/health","destination":"/api/history-health"},
+            {"source":"/v1/history/archive","destination":"/api/history-archive"},
+            {"source":"/v1/history","destination":"/api/history"}])
+        self.assertLess(rewrites.index(history[-1]),rewrites.index({"source":"/(.*)","destination":"/api/axum"}))
+        # Hobby plan: Cron at most daily; the archive run stays inside 300 s.
+        self.assertEqual(config["crons"],[{"path":"/v1/history/archive","schedule":"17 4 * * *"}])
+        self.assertEqual(config["functions"]["api/history-archive.mjs"]["maxDuration"],300)
     def test_control_never_launders_readiness_or_secrets(self):
         content=(ROOT/"api/runtime-node-probe.mjs").read_text()
         for forbidden in ("process.env","fetch(","DATABASE_URL","STELLAR_RPC_URL",

@@ -100,6 +100,34 @@ paths:
         "404": {$ref: "#/components/responses/ApiError"}
         "429": {$ref: "#/components/responses/ApiError"}
         "502": {$ref: "#/components/responses/ApiError"}
+  /v1/history:
+    post:
+      operationId: historyRpc
+      summary: Read-only SPP bootnode JSON-RPC (getEvents, getLatestLedger) over archived public pool events
+      description: >
+        Serves the followed pools', ASP membership's and key registry's
+        contract events, exactly as Stellar RPC getEvents returns them, for
+        ledgers older than the public RPC keeps. Answers -32002 (continue on
+        your RPC from data.fromLedger) at five days before its tip and -32004
+        while the archive is not ready. Public chain data only; no writes.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object}}}
+      responses:
+        "200":
+          description: JSON-RPC 2.0 response (result or error)
+          content: {application/json: {schema: {type: object}}}
+        "413": {description: Request body over 64 KiB}
+  /v1/history/health:
+    get:
+      operationId: historyHealth
+      summary: History archive progress for monitoring; no addresses
+      responses:
+        "200":
+          description: Archive tip and lag behind the public RPC
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HistoryHealth"}
 components:
   securitySchemes:
     OrganizationReadBearer:
@@ -124,6 +152,14 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorEnvelope"}
   schemas:
+    HistoryHealth:
+      type: object
+      required: [ready, archivedTip, rpcOldest, lagLedgers]
+      properties:
+        ready: {type: boolean, description: getEvents serves history and hands off inside the RPC window}
+        archivedTip: {type: [integer, "null"], description: Every followed event up to this ledger is archived}
+        rpcOldest: {type: [integer, "null"]}
+        lagLedgers: {type: [integer, "null"]}
     ErrorEnvelope:
       type: object
       required: [error, trace_id]

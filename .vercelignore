@@ -1,2 +1,10 @@
-# Not part of the API deployment: the history service runs on its own host (indexer/DEPLOY.md).
-indexer/
+# The self-hosted indexer (indexer/DEPLOY.md) is not part of the API
+# deployment, except the two files the history functions (api/history*.mjs)
+# load: the followed-contract manifest and the data lake decoder.
+indexer/*
+!indexer/bootnode
+indexer/bootnode/*
+!indexer/bootnode/deployments.testnet.json
+!indexer/lake-rpc
+indexer/lake-rpc/*
+!indexer/lake-rpc/lake.mjs

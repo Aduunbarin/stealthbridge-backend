@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline guard for the published OpenAPI: public routes are read-only GETs.
+"""Offline guard for the published OpenAPI: public routes are read-only GETs
+(plus the reviewed read-only history JSON-RPC POST).
 
 Private payments are proven and submitted on the customer's device; the public
 API documents no write, settlement or payment route. Account routes are
@@ -14,7 +15,10 @@ METHOD = re.compile(r"^    (get|post|put|patch|delete):\s*$")
 ROUTE = re.compile(r"^  (/[^\s:]+):\s*$")
 ALLOWED = {"/health", "/ready", "/internal/metrics", "/v1/network",
            "/v1/wallet/recipient/{address}", "/v1/wallet/classic-recipient/{address}",
-           "/v1/transactions/{hash}"}
+           "/v1/transactions/{hash}", "/v1/history/health", "/v1/history"}
+# Reviewed exception: the SPP bootnode protocol is JSON-RPC over POST, but
+# read-only (getEvents/getLatestLedger over archived public chain data).
+READ_ONLY_RPC = {"/v1/history"}
 DISCLOSURE = "never receives keys, notes, witnesses or proofs"
 
 
@@ -46,7 +50,7 @@ def verify(text: str) -> int:
     if set(routes) != ALLOWED:
         raise ValueError("documented routes do not match reviewed API inventory")
     for path, methods in routes.items():
-        if methods != ["get"]:
+        if methods != (["post"] if path in READ_ONLY_RPC else ["get"]):
             raise ValueError(f"unexpected method on {path}: {methods}")
     if "payments: {type: string, const: disabled}" not in schemas:
         raise ValueError("readiness must state that the server executes no payments")
@@ -57,7 +61,7 @@ def verify(text: str) -> int:
 
 def main() -> None:
     count = verify(PATH.read_text())
-    print(f"PASS: {count} public routes, all read-only GET")
+    print(f"PASS: {count} public routes, all read-only (GET, plus the reviewed history JSON-RPC)")
 
 
 if __name__ == "__main__":
