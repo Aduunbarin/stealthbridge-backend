@@ -140,6 +140,21 @@ paths:
               schema: {$ref: "#/components/schemas/RelayStatus"}
         "502": {$ref: "#/components/responses/ApiError"}
         "503": {$ref: "#/components/responses/ApiError"}
+  /v1/client-errors:
+    post:
+      operationId: reportClientError
+      summary: Privacy-safe client error report; addresses, keys, hashes, blobs, seed-like word runs, URL queries and amounts are removed before anything is stored
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ClientErrorReport"}
+      responses:
+        "204": {description: Stored after scrubbing}
+        "400": {$ref: "#/components/responses/ApiError"}
+        "413": {description: Request body over 4 KiB}
+        "429": {$ref: "#/components/responses/ApiError"}
+        "503": {$ref: "#/components/responses/ApiError"}
 components:
   securitySchemes:
     OrganizationReadBearer:
@@ -172,6 +187,17 @@ components:
         archivedTip: {type: [integer, "null"], description: Every followed event up to this ledger is archived}
         rpcOldest: {type: [integer, "null"]}
         lagLedgers: {type: [integer, "null"]}
+    ClientErrorReport:
+      type: object
+      additionalProperties: false
+      required: [code, message, route, sdkVersion, appVersion]
+      properties:
+        code: {type: string, pattern: "^[A-Za-z0-9_.:-]{1,64}$"}
+        message: {type: string, minLength: 1, maxLength: 1000}
+        route: {type: string, minLength: 1, maxLength: 200}
+        sdkVersion: {type: string, pattern: "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,23}$"}
+        appVersion: {type: string, pattern: "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,23}$"}
+        userAgentFamily: {type: string, pattern: "^[A-Za-z][A-Za-z ]{0,23}$"}
     RelayStatus:
       type: object
       required: [configured, network, channels, channelsBelowThreshold, lowBalanceThresholdXlm, lowestChannelBalanceXlm, spentLast24hXlm, dailyBudgetXlm, observedAtUnix]

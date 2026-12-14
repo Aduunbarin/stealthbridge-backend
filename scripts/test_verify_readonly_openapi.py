@@ -11,7 +11,7 @@ SPEC = (ROOT / "api/openapi.yaml").read_text()
 
 class ReadOnlyOpenApiTests(unittest.TestCase):
     def test_published_spec_is_read_only(self):
-        self.assertEqual(verify(SPEC), 10)
+        self.assertEqual(verify(SPEC), 11)
 
     def test_a_write_method_is_rejected(self):
         bad = SPEC.replace("  /v1/network:\n    get:", "  /v1/network:\n    post:", 1)
@@ -23,6 +23,14 @@ class ReadOnlyOpenApiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected method"):
             verify(bad)
         bad = SPEC.replace("  /v1/history:\n    post:", "  /v1/history:\n    get:", 1)
+        with self.assertRaisesRegex(ValueError, "unexpected method"):
+            verify(bad)
+
+    def test_only_the_reviewed_error_report_may_post_besides_history(self):
+        bad = SPEC.replace("  /v1/client-errors:\n    post:", "  /v1/client-errors:\n    get:", 1)
+        with self.assertRaisesRegex(ValueError, "unexpected method"):
+            verify(bad)
+        bad = SPEC.replace("  /v1/relay/private/status:\n    get:", "  /v1/relay/private/status:\n    post:", 1)
         with self.assertRaisesRegex(ValueError, "unexpected method"):
             verify(bad)
 

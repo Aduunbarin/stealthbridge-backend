@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline guard for the published OpenAPI: public routes are read-only GETs
-(plus the reviewed read-only history JSON-RPC POST).
+(plus the reviewed read-only history JSON-RPC POST and the scrubbed client error report POST).
 
 Private payments are proven and submitted on the customer's device; the public
 API documents no write, settlement or payment route. Account routes are
@@ -16,10 +16,14 @@ ROUTE = re.compile(r"^  (/[^\s:]+):\s*$")
 ALLOWED = {"/health", "/ready", "/internal/metrics", "/v1/network",
            "/v1/wallet/recipient/{address}", "/v1/wallet/classic-recipient/{address}",
            "/v1/transactions/{hash}", "/v1/history/health", "/v1/history",
-           "/v1/relay/private/status"}
+           "/v1/relay/private/status", "/v1/client-errors"}
 # Reviewed exception: the SPP bootnode protocol is JSON-RPC over POST, but
 # read-only (getEvents/getLatestLedger over archived public chain data).
 READ_ONLY_RPC = {"/v1/history"}
+# Reviewed exception: scrubbed client error reports (no addresses, keys,
+# hashes, blobs, seed-like runs, URL queries or amounts are stored). It moves
+# no value and returns no data.
+SCRUBBED_REPORTS = {"/v1/client-errors"}
 DISCLOSURE = "never receives keys, notes, witnesses or proofs"
 
 
@@ -51,7 +55,7 @@ def verify(text: str) -> int:
     if set(routes) != ALLOWED:
         raise ValueError("documented routes do not match reviewed API inventory")
     for path, methods in routes.items():
-        if methods != (["post"] if path in READ_ONLY_RPC else ["get"]):
+        if methods != (["post"] if path in READ_ONLY_RPC | SCRUBBED_REPORTS else ["get"]):
             raise ValueError(f"unexpected method on {path}: {methods}")
     if "payments: {type: string, const: disabled}" not in schemas:
         raise ValueError("readiness must state that the server executes no payments")
@@ -62,7 +66,7 @@ def verify(text: str) -> int:
 
 def main() -> None:
     count = verify(PATH.read_text())
-    print(f"PASS: {count} public routes, all read-only (GET, plus the reviewed history JSON-RPC)")
+    print(f"PASS: {count} public routes, all read-only (GET, plus the reviewed history JSON-RPC and client error report)")
 
 
 if __name__ == "__main__":

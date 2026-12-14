@@ -7,6 +7,7 @@ pub mod account_sessions;
 pub mod authz;
 pub(crate) mod b64;
 pub mod business_onboarding;
+pub mod client_errors;
 pub mod feature_readiness;
 pub mod org_auth;
 pub mod organization_team;

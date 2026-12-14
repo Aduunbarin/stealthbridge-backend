@@ -1129,6 +1129,12 @@ pub fn router(state: AppState) -> Router {
             get(public_classic_recipient_presence),
         )
         .route(
+            crate::client_errors::PATH,
+            axum::routing::post(crate::client_errors::report)
+                .options(crate::client_errors::preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             crate::private_relay::STATUS_PATH,
             get(crate::private_relay::status),
         )
