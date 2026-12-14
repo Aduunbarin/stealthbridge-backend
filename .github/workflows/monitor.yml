@@ -1,0 +1,62 @@
+name: Production monitor
+# Every 15 minutes: backend readiness, features, history, relay (after topping
+# up low channels) and the frontend's key assets. One issue, "incident:
+# production monitor failing", is opened or updated while anything fails and
+# closed when everything passes again. The backend endpoints remain the source
+# of truth; the artifact is a compact summary of the last run.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: production-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TITLE: "incident: production monitor failing"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run checks
+        id: checks
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set +e
+          python3 scripts/production_monitor.py --summary summary.json --failures failures.md
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: monitor-summary
+          path: summary.json
+          retention-days: 7
+      - name: Open, update or close the incident issue
+        run: |
+          set -euo pipefail
+          number=$(gh issue list --state open --label incident --search "\"$TITLE\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
+          if [ "${{ steps.checks.outputs.status }}" = "0" ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "All production checks pass again ($(date -u +%Y-%m-%dT%H:%M:%SZ)). Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            fi
+            exit 0
+          fi
+          gh label create incident --color d73a4a --description "Production incident" 2>/dev/null || true
+          body="$(cat failures.md)
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body "$body"
+          else
+            gh issue create --title "$TITLE" --label incident --body "$body"
+          fi
+      - name: Fail the run when a check failed
+        if: steps.checks.outputs.status != '0'
+        run: exit 1
