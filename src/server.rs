@@ -1133,6 +1133,11 @@ pub fn router(state: AppState) -> Router {
             get(crate::private_relay::status),
         )
         .route(
+            crate::private_relay::TOP_UP_PATH,
+            axum::routing::post(crate::private_relay::top_up)
+                .layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
             crate::private_relay::LEASE_PATH,
             axum::routing::post(crate::private_relay::lease)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),

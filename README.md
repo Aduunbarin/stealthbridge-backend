@@ -207,6 +207,7 @@ Point the [frontend](https://github.com/stealthbridge-labs/stealthbridge-fronten
 | `DATABASE_URL` | for account features | PostgreSQL, TLS for remote hosts |
 | `STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET` | for account routes | HMAC secret shared with the BFF (≥ 32 bytes) |
 | `STEALTHBRIDGE_RELAYER_SECRET` | no | Fee-payer key for the relay; never returned or logged |
+| `CRON_SECRET` | for scheduled jobs | Bearer secret (≥ 32 bytes) for `/v1/history/archive` and `POST /v1/relay/private/top-up` (Testnet only: tops up every relay channel under 100 XLM from Friendbot, answers counts only; refuses any other `STEALTHBRIDGE_NETWORK`) |
 | `STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED` | no | Saved recipients (public addresses; stays off until recipients are shielded addresses) |
 | `STEALTHBRIDGE_METRICS_TOKEN` | no | Bearer token for `/internal/metrics` |
 | `STEALTHBRIDGE_RPC_READS_PER_MINUTE` | no | Per-client RPC read limit (default 60, max 120) |

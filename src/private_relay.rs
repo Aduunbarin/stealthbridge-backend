@@ -49,6 +49,7 @@ pub const LEASE_PATH: &str = "/v1/relay/private/lease";
 pub const SIGN_PATH: &str = "/v1/relay/private/sign";
 pub const RELEASE_PATH: &str = "/v1/relay/private/release";
 pub const STATUS_PATH: &str = "/v1/relay/private/status";
+pub const TOP_UP_PATH: &str = "/v1/relay/private/top-up";
 const DOMAIN: &str = "stealthbridge-private-relay-v1";
 
 /// Plain shielded pools in the privacy lock (stealthbridge-contracts
@@ -384,7 +385,13 @@ async fn account_state(
 }
 
 async fn friendbot(state: &AppState, address: &str) -> Result<(), &'static str> {
-    let url = format!("https://friendbot.stellar.org/?addr={address}");
+    // The override exists for local tests only; it is ignored unless the
+    // local-network switch is on, so production always uses SDF's Friendbot.
+    let base = std::env::var("STEALTHBRIDGE_FRIENDBOT_URL")
+        .ok()
+        .filter(|_| relayer::local_network_allowed())
+        .unwrap_or_else(|| "https://friendbot.stellar.org/".to_owned());
+    let url = format!("{base}?addr={address}");
     match state.http().get(url).send().await {
         Ok(r) if r.status().is_success() => Ok(()),
         _ => Err("CHANNEL_FUNDING_FAILED"),
@@ -565,6 +572,88 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
         StatusCode::OK,
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(body),
+    )
+        .into_response()
+}
+
+// ------------------------------------------------------------- top-up
+
+/// `Authorization: Bearer <CRON_SECRET>`, compared in constant time; a secret
+/// under 32 bytes is never accepted.
+pub fn top_up_authorized(header: Option<&str>, secret: Option<&str>) -> bool {
+    let (Some(header), Some(secret)) = (header, secret) else {
+        return false;
+    };
+    let expected = format!("Bearer {secret}");
+    secret.len() >= 32
+        && header.len() == expected.len()
+        && header
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |d, (a, b)| d | (a ^ b))
+            == 0
+}
+
+/// Friendbot exists only on Testnet: any other named network refuses.
+pub fn top_up_network_allowed(network: Option<&str>) -> bool {
+    matches!(network.map(str::trim), None | Some("") | Some("testnet"))
+}
+
+/// Tops up every channel under the threshold from Friendbot (Testnet only).
+/// For a scheduled monitor; counts only.
+pub async fn top_up(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let secret = std::env::var("CRON_SECRET").ok();
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if !top_up_authorized(header, secret.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !top_up_network_allowed(std::env::var("STEALTHBRIDGE_NETWORK").ok().as_deref()) {
+        return fail("NETWORK_NOT_ALLOWED", StatusCode::FORBIDDEN);
+    }
+    let Some(relayer) = std::env::var("STEALTHBRIDGE_RELAYER_SECRET")
+        .ok()
+        .and_then(|s| relayer::relayer_key(&s))
+    else {
+        return fail("RELAYER_NOT_CONFIGURED", StatusCode::SERVICE_UNAVAILABLE);
+    };
+    match relayer::network_passphrase(&state).await {
+        Ok(p) if p == relayer::TESTNET_PASSPHRASE => {}
+        Ok(_) | Err(relayer::RelayError::NotTestnet) => {
+            return fail("NETWORK_NOT_ALLOWED", StatusCode::FORBIDDEN)
+        }
+        Err(_) => return fail("NETWORK_UNAVAILABLE", StatusCode::BAD_GATEWAY),
+    }
+    let balances = match channel_balances(&state, &relayer).await {
+        Ok(b) => b,
+        Err(code) => return fail(code, StatusCode::BAD_GATEWAY),
+    };
+    let (mut topped_up, mut failed) = (0u32, 0u32);
+    for (i, balance) in balances.iter().enumerate() {
+        if balance.unwrap_or(0) >= LOW_BALANCE {
+            continue;
+        }
+        let key = channel_key(&relayer, i as u32);
+        match ensure_funded(&state, &key, relayer::TESTNET_PASSPHRASE).await {
+            Ok(()) => topped_up += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    let status = if failed == 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (
+        status,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "channels": balances.len(),
+            "alreadyFunded": balances.len() as u32 - topped_up - failed,
+            "toppedUp": topped_up,
+            "failed": failed,
+        })),
     )
         .into_response()
 }
@@ -1009,6 +1098,26 @@ mod tests {
         assert_eq!(body["dailyBudgetXlm"], 1000.0);
         let text = body.to_string();
         assert!(!text.contains("\"G") && !text.contains("\"channel\":"));
+    }
+
+    #[test]
+    fn top_up_needs_the_cron_secret_and_testnet() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let good = format!("Bearer {secret}");
+        assert!(top_up_authorized(Some(&good), Some(secret)));
+        assert!(!top_up_authorized(None, Some(secret)));
+        assert!(!top_up_authorized(Some(&good), None));
+        assert!(!top_up_authorized(
+            Some("Bearer 0123456789abcdef0123456789abcdeX"),
+            Some(secret)
+        ));
+        assert!(!top_up_authorized(Some(secret), Some(secret)));
+        // A short secret never authorizes, even when it matches.
+        assert!(!top_up_authorized(Some("Bearer short"), Some("short")));
+        assert!(top_up_network_allowed(None));
+        assert!(top_up_network_allowed(Some("testnet")));
+        assert!(!top_up_network_allowed(Some("mainnet")));
+        assert!(!top_up_network_allowed(Some("public")));
     }
 
     #[test]
