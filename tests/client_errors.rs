@@ -51,7 +51,14 @@ async fn post(base: &str, ip: &str, body: &Value) -> StatusCode {
 #[tokio::test]
 async fn stored_rows_hold_no_address_hash_amount_or_ip() {
     let (base, db) = start().await;
-    let code = format!("SEND_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    // Letters only: digits runs in a code are scrubbed like any other text.
+    let code = format!(
+        "SEND_{}",
+        Uuid::new_v4().as_bytes()[..8]
+            .iter()
+            .map(|b| (b'A' + b % 26) as char)
+            .collect::<String>()
+    );
     let ip = "203.0.113.77";
     assert_eq!(post(&base, ip, &body(&code)).await, StatusCode::NO_CONTENT);
     let row = sqlx::query("SELECT * FROM client_error_reports WHERE code = $1")
