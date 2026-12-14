@@ -19,7 +19,7 @@ use std::{
     error::Error,
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -194,10 +194,83 @@ fn rpc_http_client() -> Result<Client, reqwest::Error> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
 }
+/// At most this many endpoints in `STELLAR_RPC_URL`.
+const MAX_RPC_ENDPOINTS: usize = 5;
+const ENDPOINT_UNCHECKED: u8 = 0;
+const ENDPOINT_VERIFIED: u8 = 1;
+const ENDPOINT_WRONG_NETWORK: u8 = 2;
+
+/// The configured Stellar RPC endpoints, in order of preference. A call tries
+/// the last endpoint that answered first, then the others, on network errors,
+/// 5xx and 429 only. With more than one endpoint each is asked for its
+/// network passphrase before first use; one that is not an allowed network is
+/// never used, so a failover can never cross to another network.
+struct RpcEndpoints {
+    urls: Vec<String>,
+    active: AtomicUsize,
+    state: Vec<AtomicU8>,
+}
+
+impl RpcEndpoints {
+    fn new(urls: Vec<String>) -> Self {
+        let state = urls
+            .iter()
+            .map(|_| AtomicU8::new(ENDPOINT_UNCHECKED))
+            .collect();
+        Self {
+            urls,
+            active: AtomicUsize::new(0),
+            state,
+        }
+    }
+}
+
+/// Why one endpoint did not give an answer.
+enum EndpointError {
+    /// Network error, timeout, 5xx or 429: try the next endpoint.
+    Transient,
+    /// The endpoint answered, just not usefully: no other endpoint is asked.
+    Definite,
+}
+
+fn validate_rpc_url(raw: &str) -> Result<(), Box<dyn Error>> {
+    let url = reqwest::Url::parse(raw)?;
+    // Plain HTTP only for an explicitly enabled local quickstart network.
+    let local_http = url.scheme() == "http"
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+        && crate::relayer::local_network_allowed();
+    if (url.scheme() != "https" && !local_http)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("STELLAR_RPC_URL must be HTTPS with no credentials, query or fragment".into());
+    }
+    Ok(())
+}
+
+/// `STELLAR_RPC_URL` is one URL or a comma-separated list, in order of preference.
+fn parse_rpc_urls(value: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let urls: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if urls.is_empty() || urls.len() > MAX_RPC_ENDPOINTS {
+        return Err(format!("STELLAR_RPC_URL needs 1 to {MAX_RPC_ENDPOINTS} URLs").into());
+    }
+    for u in &urls {
+        validate_rpc_url(u)?;
+    }
+    Ok(urls)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     http: Client,
-    rpc_url: String,
+    rpc: Arc<RpcEndpoints>,
     pub(crate) db: Option<PgPool>,
     rpc_permits: Arc<Semaphore>,
     rpc_rate_limit: Arc<Mutex<PublicReadLimiter>>,
@@ -234,23 +307,10 @@ impl AppState {
     }
 
     pub async fn from_env() -> Result<Self, Box<dyn Error>> {
-        let rpc_url = env::var("STELLAR_RPC_URL")
-            .unwrap_or_else(|_| "https://soroban-testnet.stellar.org".to_owned());
-        let url = reqwest::Url::parse(&rpc_url)?;
-        // Plain HTTP only for an explicitly enabled local quickstart network.
-        let local_http = url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
-            && crate::relayer::local_network_allowed();
-        if (url.scheme() != "https" && !local_http)
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(
-                "STELLAR_RPC_URL must be HTTPS with no credentials, query or fragment".into(),
-            );
-        }
+        let rpc_urls = parse_rpc_urls(
+            &env::var("STELLAR_RPC_URL")
+                .unwrap_or_else(|_| "https://soroban-testnet.stellar.org".to_owned()),
+        )?;
         let http = rpc_http_client()?;
         let db = match env::var("DATABASE_URL") {
             Ok(database_url) if !database_url.is_empty() => {
@@ -282,7 +342,7 @@ impl AppState {
         }
         Ok(Self {
             http,
-            rpc_url,
+            rpc: Arc::new(RpcEndpoints::new(rpc_urls)),
             db,
             rpc_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPC)),
             rpc_rate_limit: Arc::new(Mutex::new(PublicReadLimiter::new(configured_read_limit()?))),
@@ -296,7 +356,9 @@ impl AppState {
     pub fn without_db() -> Self {
         Self {
             http: rpc_http_client().expect("create bounded no-redirect Testnet HTTP client"),
-            rpc_url: "https://soroban-testnet.stellar.org".to_owned(),
+            rpc: Arc::new(RpcEndpoints::new(vec![
+                "https://soroban-testnet.stellar.org".to_owned(),
+            ])),
             db: None,
             rpc_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPC)),
             rpc_rate_limit: Arc::new(Mutex::new(PublicReadLimiter::new(
@@ -324,29 +386,95 @@ impl AppState {
         // Backpressure is bounded: no unbounded simultaneous Stellar RPC calls.
         // Permit release is automatic, including after timeout/cancellation.
         let _permit = self.rpc_permits.try_acquire().map_err(|_| ())?;
-        let mut response = self.http.post(&self.rpc_url)
+        let rpc = &self.rpc;
+        let n = rpc.urls.len();
+        let start = rpc.active.load(Ordering::Relaxed) % n;
+        for offset in 0..n {
+            let i = (start + offset) % n;
+            if n > 1 {
+                match rpc.state[i].load(Ordering::Relaxed) {
+                    ENDPOINT_WRONG_NETWORK => continue,
+                    ENDPOINT_UNCHECKED => match self.endpoint_network(i).await {
+                        Ok(true) => rpc.state[i].store(ENDPOINT_VERIFIED, Ordering::Relaxed),
+                        Ok(false) => {
+                            warn!("A configured Stellar RPC endpoint is on another network; it will not be used");
+                            rpc.state[i].store(ENDPOINT_WRONG_NETWORK, Ordering::Relaxed);
+                            continue;
+                        }
+                        Err(_) => continue,
+                    },
+                    _ => {}
+                }
+            }
+            match self
+                .call_endpoint(&rpc.urls[i], method, params.clone())
+                .await
+            {
+                Ok(v) => {
+                    rpc.active.store(i, Ordering::Relaxed);
+                    return Ok(v);
+                }
+                Err(EndpointError::Definite) => return Err(()),
+                Err(EndpointError::Transient) => continue,
+            }
+        }
+        Err(())
+    }
+
+    /// Whether endpoint `i` reports an allowed network.
+    async fn endpoint_network(&self, i: usize) -> Result<bool, EndpointError> {
+        let reply = self
+            .call_endpoint(&self.rpc.urls[i], "getNetwork", None)
+            .await?;
+        Ok(reply
+            .get("passphrase")
+            .and_then(Value::as_str)
+            .is_some_and(crate::relayer::allowed_network))
+    }
+
+    async fn call_endpoint(
+        &self,
+        url: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, EndpointError> {
+        let mut response = self.http.post(url)
             .json(&json!({"jsonrpc":"2.0","id":"stealthbridge-observer","method":method,"params":params.unwrap_or(json!({}))}))
-            .send().await.map_err(|_| ())?;
-        if !response.status().is_success() {
-            return Err(());
+            .send().await.map_err(|_| EndpointError::Transient)?;
+        let status = response.status();
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(EndpointError::Transient);
+        }
+        if !status.is_success() {
+            return Err(EndpointError::Definite);
         }
         if response
             .content_length()
             .is_some_and(|len| len > MAX_RPC_BODY_BYTES as u64)
         {
-            return Err(());
+            return Err(EndpointError::Definite);
         }
         // Do not use response.json(): a broken RPC could return arbitrarily
         // large, untrusted XDR/event payloads before parsing even starts.
         let mut body = Vec::with_capacity(4096);
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| EndpointError::Transient)?
+        {
             if chunk.len() > MAX_RPC_BODY_BYTES - body.len() {
-                return Err(());
+                return Err(EndpointError::Definite);
             }
             body.extend_from_slice(&chunk);
         }
-        let payload: Value = serde_json::from_slice(&body).map_err(|_| ())?;
-        Self::checked_rpc_envelope(&payload)
+        let payload: Value = serde_json::from_slice(&body).map_err(|_| EndpointError::Definite)?;
+        Self::checked_rpc_envelope(&payload).map_err(|_| EndpointError::Definite)
+    }
+
+    #[cfg(test)]
+    fn with_rpc_urls(mut self, urls: Vec<String>) -> Self {
+        self.rpc = Arc::new(RpcEndpoints::new(urls));
+        self
     }
 
     fn checked_rpc_envelope(payload: &Value) -> Result<Value, ()> {
@@ -1473,12 +1601,144 @@ mod tests {
                 .await
                 .expect("test RPC server");
         });
-        let mut state = AppState::without_db();
-        state.rpc_url = format!("http://{addr}/rpc");
+        let state = AppState::without_db().with_rpc_urls(vec![format!("http://{addr}/rpc")]);
         assert!(state.rpc("getNetwork").await.is_err());
         assert_eq!(target_hits.load(Ordering::SeqCst), 0);
         handle.abort();
     }
+    /// A mock RPC: `status` for every call but getNetwork, which names `passphrase`.
+    /// Returns its URL and the number of non-getNetwork calls it served.
+    async fn mock_rpc(status: u16, passphrase: &'static str) -> (String, Arc<AtomicU64>) {
+        use axum::routing::post;
+        let hits = Arc::new(AtomicU64::new(0));
+        let counted = hits.clone();
+        let app = Router::new().route(
+            "/rpc",
+            post(move |Json(req): Json<Value>| {
+                let counted = counted.clone();
+                async move {
+                    if req["method"] == "getNetwork" {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({"jsonrpc":"2.0","id":"stealthbridge-observer","result":{"passphrase":passphrase}})),
+                        );
+                    }
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::from_u16(status).unwrap(),
+                        Json(json!({"jsonrpc":"2.0","id":"stealthbridge-observer","result":{"from":"mock"}})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/rpc", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, hits)
+    }
+
+    fn failover_state(urls: Vec<String>) -> AppState {
+        AppState::without_db().with_rpc_urls(urls)
+    }
+
+    #[tokio::test]
+    async fn rpc_fails_over_on_5xx_and_429_and_sticks_to_the_endpoint_that_answered() {
+        for broken in [503u16, 500, 429] {
+            let (a, a_hits) = mock_rpc(broken, TESTNET_PASSPHRASE).await;
+            let (b, b_hits) = mock_rpc(200, TESTNET_PASSPHRASE).await;
+            let state = failover_state(vec![a, b]);
+            assert!(state.rpc("getLatestLedger").await.is_ok(), "{broken}");
+            assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+            // Sticky: the next calls go straight to the endpoint that answered.
+            assert!(state.rpc("getLatestLedger").await.is_ok());
+            assert!(state.rpc("getLatestLedger").await.is_ok());
+            assert_eq!(
+                a_hits.load(Ordering::SeqCst),
+                1,
+                "{broken}: primary asked again"
+            );
+            assert_eq!(b_hits.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_fails_over_on_a_network_error() {
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}/rpc", l.local_addr().unwrap())
+        }; // listener dropped: connection refused
+        let (b, b_hits) = mock_rpc(200, TESTNET_PASSPHRASE).await;
+        let state = failover_state(vec![dead, b]);
+        assert!(state.rpc("getLatestLedger").await.is_ok());
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_definite_answer_is_not_retried_elsewhere() {
+        let (a, _) = mock_rpc(400, TESTNET_PASSPHRASE).await;
+        let (b, b_hits) = mock_rpc(200, TESTNET_PASSPHRASE).await;
+        let state = failover_state(vec![a, b]);
+        assert!(state.rpc("getLatestLedger").await.is_err());
+        assert_eq!(b_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_on_another_network_is_never_used() {
+        let (a, a_hits) = mock_rpc(200, "Public Global Stellar Network ; September 2015").await;
+        let (b, b_hits) = mock_rpc(200, TESTNET_PASSPHRASE).await;
+        let state = failover_state(vec![a, b]);
+        for _ in 0..3 {
+            assert!(state.rpc("getLatestLedger").await.is_ok());
+        }
+        assert_eq!(
+            a_hits.load(Ordering::SeqCst),
+            0,
+            "the wrong network answered a call"
+        );
+        assert_eq!(b_hits.load(Ordering::SeqCst), 3);
+        // Only wrong-network endpoints: nothing to use.
+        let (c, c_hits) = mock_rpc(200, "Public Global Stellar Network ; September 2015").await;
+        assert!(
+            failover_state(vec![c]).rpc("getLatestLedger").await.is_ok(),
+            "a single configured URL keeps the old behaviour"
+        );
+        assert_eq!(c_hits.load(Ordering::SeqCst), 1);
+        let (d, _) = mock_rpc(200, "Public Global Stellar Network ; September 2015").await;
+        let (e, e_hits) = mock_rpc(200, "Another Network").await;
+        assert!(failover_state(vec![d, e])
+            .rpc("getLatestLedger")
+            .await
+            .is_err());
+        assert_eq!(e_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rpc_urls_are_a_validated_comma_separated_list() {
+        let two = parse_rpc_urls(" https://a.example/rpc , https://b.example/v1/KEY ").unwrap();
+        assert_eq!(
+            two,
+            vec!["https://a.example/rpc", "https://b.example/v1/KEY"]
+        );
+        assert_eq!(
+            parse_rpc_urls("https://soroban-testnet.stellar.org")
+                .unwrap()
+                .len(),
+            1
+        );
+        for bad in [
+            "",
+            " , ",
+            "http://a.example",
+            "https://user:pw@a.example",
+            "https://a.example/rpc?key=1",
+            "https://a.example,http://b.example",
+            "https://1.example,https://2.example,https://3.example,https://4.example,https://5.example,https://6.example",
+        ] {
+            assert!(parse_rpc_urls(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn remote_postgres_requires_tls_and_local_ci_remains_supported() {
         assert!(validate_database_transport("postgres://ci:ci@localhost:5432/ci").is_ok());

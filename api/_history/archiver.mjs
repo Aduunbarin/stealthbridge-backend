@@ -6,7 +6,7 @@
 // idempotent (inserts ignore known event ids), and bounded by a time budget.
 import { zstdDecompressSync } from "node:zlib";
 import { StrKey } from "@stellar/stellar-sdk";
-import { decodeLedgerEvents, fetchRetry, ledgerKey } from "../../indexer/lake-rpc/lake.mjs";
+import { createRpcPool, decodeLedgerEvents, fetchRetry, ledgerKey } from "../../indexer/lake-rpc/lake.mjs";
 
 export const RPC_MARGIN = 720; // stay ~1 h clear of the RPC's moving oldest edge
 export const RPC_PAGE = 10_000;
@@ -40,10 +40,11 @@ export function createLakeSource({ baseUrl, contractIds, fetchImpl = fetch }) {
   };
 }
 
-/** Stellar RPC client (getHealth, getEvents) with retries. */
-export function createRpcSource({ url, fetchImpl = fetch }) {
+/** Stellar RPC client (getHealth, getEvents) with retries and failover across `urls`. */
+export function createRpcSource({ url, urls, fetchImpl = fetch, tries }) {
+  const pool = createRpcPool({ urls: urls ?? [url], fetchImpl, tries });
   const call = async (method, params) => {
-    const r = await fetchRetry(fetchImpl, url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) }), signal: AbortSignal.timeout(30_000) });
+    const r = await pool.post(JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) }));
     if (!r.ok) throw new Error(`RPC ${method}: HTTP ${r.status}`);
     const body = await r.json();
     if (body.error) throw new Error(`RPC ${method}: ${body.error.code} ${body.error.message}`);

@@ -1,5 +1,5 @@
 // /v1/history/health: archive progress for monitoring. No addresses.
-import { RPC_URL, TESTNET } from "./_history/config.mjs";
+import { RPC_URLS, TESTNET } from "./_history/config.mjs";
 import { CORS, json, servable } from "./_history/protocol.mjs";
 import { createNeonStore } from "./_history/store-neon.mjs";
 import { createRpcSource } from "./_history/archiver.mjs";
@@ -27,6 +27,6 @@ export async function GET() {
   let store;
   try { store = createNeonStore({ databaseUrl: process.env.DATABASE_URL, key: TESTNET.key }); }
   catch { store = { state: async () => null }; }
-  return json(200, await healthOf({ store, rpc: createRpcSource({ url: RPC_URL }) }));
+  return json(200, await healthOf({ store, rpc: createRpcSource({ urls: RPC_URLS }) }));
 }
 export const OPTIONS = () => new Response(null, { status: 204, headers: { ...CORS, "cache-control": "no-store" } });

@@ -25,6 +25,17 @@ The production history service runs inside this repo's Vercel project and its Ne
 - First backfill on Vercel (iad1): pass 1 read 81,984 lake ledgers in 230 s (356 ledgers/s); pass 2 read the remaining 21,869 lake ledgers and the RPC window in 62 s and reported `{"ready":true,"archivedTip":6232457,"rpcOldest":6111498,"lagLedgers":0}`. 126 events from ledger 6008353 (ASP membership: none, as expected). An hourly pass afterwards is a few RPC calls.
 - A fresh browser profile on a local production build, with the bootnode URL on a local server running the same protocol code over a copy of the live archive's rows: synced 118 events, was handed off at `fromLedger` 6146057, passed the client's on-chain history check and shielded 1 USDC (`6a7701517050c66994f4e50b7a272842e84b32ca7f49a64f69eebb90c3183da2`); a second fresh profile (the recipient) listed its 6 received private payments. This machine cannot reach `*.vercel.app` directly, so the browser could not call the live route itself; its responses and CORS headers were checked through the Vercel fetch tool and from GitHub Actions.
 
+## Adding a managed RPC provider
+
+The public Testnet RPC is the only endpoint configured today. A managed provider adds a second one without code changes:
+
+1. Create an account with the provider yourself and copy its Stellar Testnet RPC URL. Several providers serve Soroban RPC and Horizon on one endpoint; only the RPC path is used here. The URL often carries the API key in its path, which is allowed (no query string, no `user:pass@`, HTTPS only). Treat it as a secret.
+2. In the backend's Vercel project set `STELLAR_RPC_URL` to a comma-separated list in order of preference, for example `https://soroban-testnet.stellar.org,<provider URL>`. At most 5 URLs. The Rust API and the history functions (`api/history*.mjs`) both read this variable. The Docker `lake-rpc` reads `RPC_URL` with the same list syntax.
+3. Redeploy. Behaviour: each call goes to the endpoint that last answered, then the others in order, on a network error, 5xx or 429 only (a 4xx or a JSON-RPC error is an answer and is not retried elsewhere). It stays on the endpoint that answered. With more than one URL every endpoint is asked `getNetwork` before its first use, and one that is not on Testnet is never used, so a failover cannot cross networks. With one URL nothing changes.
+4. Check `/ready`, `/v1/diagnostics/features` and `/v1/history/health` afterwards.
+
+Preference order matters for cost: put the free endpoint first and the paid one second, or the other way round if the provider's reliability is the point.
+
 ## Self-hosting (fintechs, or another network)
 
 The Docker setup below runs upstream's own bootnode instead. It stays the option for anyone who wants to run the history service themselves.

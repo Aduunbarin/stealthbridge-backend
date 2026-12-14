@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { eventId } from "../../../indexer/lake-rpc/lake.mjs";
-import { RPC_MARGIN, createLakeSource, cursorCoveredLedger, runArchive } from "../archiver.mjs";
+import { RPC_MARGIN, createLakeSource, createRpcSource, cursorCoveredLedger, runArchive } from "../archiver.mjs";
 import { authorized } from "../../history-archive.mjs";
 import { healthOf } from "../../history-health.mjs";
 import { contractsOf, deploymentKey } from "../config.mjs";
@@ -154,4 +154,24 @@ test("manifest: pools, ASP membership and registry; start at the earliest enable
   const c = contractsOf(m);
   assert.deepEqual(c, { contractIds: ["P2", "P1", "M", "R"], startLedger: 10 });
   assert.notEqual(deploymentKey("testnet", c), deploymentKey("testnet", { ...c, contractIds: [...c.contractIds, "X"] }));
+});
+
+test("the archiver's RPC source fails over, sticks, and never uses another network", async () => {
+  const PASS = "Test SDF Network ; September 2015";
+  const served = [];
+  const fetchImpl = async (url, init) => {
+    const { method } = JSON.parse(init.body);
+    if (url === "https://down") throw new TypeError("fetch failed");
+    if (method === "getNetwork") return Response.json({ jsonrpc: "2.0", id: 1, result: { passphrase: url === "https://other" ? "Public Global Stellar Network ; September 2015" : PASS } });
+    served.push(url);
+    if (url === "https://busy") return new Response("busy", { status: 503 });
+    return Response.json({ jsonrpc: "2.0", id: 1, result: { oldestLedger: 10, latestLedger: 20 } });
+  };
+  const rpc = createRpcSource({ urls: ["https://down", "https://other", "https://busy", "https://good"], fetchImpl, tries: 1 });
+  assert.deepEqual(await rpc.health(), { oldestLedger: 10, latestLedger: 20 });
+  await rpc.health();
+  assert.deepEqual(served, ["https://busy", "https://good", "https://good"]);
+  // A JSON-RPC error is an answer, not a reason to fail over.
+  const erroring = createRpcSource({ urls: ["https://a", "https://b"], tries: 1, fetchImpl: async (url, init) => JSON.parse(init.body).method === "getNetwork" ? Response.json({ result: { passphrase: PASS } }) : Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "bad" } }) });
+  await assert.rejects(erroring.health(), /-32602/);
 });

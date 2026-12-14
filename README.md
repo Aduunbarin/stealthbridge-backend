@@ -204,7 +204,7 @@ Point the [frontend](https://github.com/stealthbridge-labs/stealthbridge-fronten
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `STELLAR_RPC_URL` | yes | Stellar RPC; the service checks it reports the Testnet passphrase |
+| `STELLAR_RPC_URL` | yes | Stellar RPC; the service checks it reports the Testnet passphrase. May be a comma-separated list in order of preference (at most 5, all HTTPS): a call that hits a network error, 5xx or 429 moves to the next URL and stays on the one that answered; with several URLs each must report an allowed network before first use. The history functions read the same variable. See [`indexer/DEPLOY.md`](indexer/DEPLOY.md#adding-a-managed-rpc-provider) |
 | `DATABASE_URL` | for account features | PostgreSQL, TLS for remote hosts |
 | `STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET` | for account routes | HMAC secret shared with the BFF (≥ 32 bytes) |
 | `STEALTHBRIDGE_RELAYER_SECRET` | no | Fee-payer key for the relay; never returned or logged |

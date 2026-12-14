@@ -1,7 +1,7 @@
 // /v1/history/archive: one bounded archive run (Vercel Cron daily, GitHub
 // Actions hourly). Requires `Authorization: Bearer $CRON_SECRET`.
 import { timingSafeEqual } from "node:crypto";
-import { LAKE_URL, RPC_URL, TESTNET } from "./_history/config.mjs";
+import { LAKE_URL, RPC_URLS, TESTNET } from "./_history/config.mjs";
 import { json } from "./_history/protocol.mjs";
 import { createNeonStore } from "./_history/store-neon.mjs";
 import { createLakeSource, createRpcSource, runArchive } from "./_history/archiver.mjs";
@@ -24,7 +24,7 @@ async function handle(request) {
     const result = await runArchive({
       store,
       lake: createLakeSource({ baseUrl: LAKE_URL, contractIds: TESTNET.contractIds }),
-      rpc: createRpcSource({ url: RPC_URL }),
+      rpc: createRpcSource({ urls: RPC_URLS }),
       contractIds: TESTNET.contractIds,
       startLedger: TESTNET.startLedger,
     });

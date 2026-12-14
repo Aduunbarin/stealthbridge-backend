@@ -28,5 +28,8 @@ export const TESTNET = (() => {
   return { ...c, key: deploymentKey(manifest.network, c), network: manifest.network };
 })();
 
-export const RPC_URL = "https://soroban-testnet.stellar.org";
+import { parseRpcUrls } from "../../indexer/lake-rpc/lake.mjs";
+
+/** `STELLAR_RPC_URL` (shared with the Rust API): one URL or a comma-separated list, in order of preference. */
+export const RPC_URLS = parseRpcUrls(process.env.STELLAR_RPC_URL, "https://soroban-testnet.stellar.org");
 export const LAKE_URL = "https://aws-public-blockchain.s3.us-east-2.amazonaws.com/v1.1/stellar/ledgers/testnet/2025-12-18";

@@ -1,7 +1,7 @@
 // /v1/history: the SPP bootnode JSON-RPC (getEvents, getLatestLedger) over the
 // history archive, for NEXT_PUBLIC_STEALTHBRIDGE_BOOTNODE_URL. Read-only,
 // public chain data, no logging of requests or client addresses.
-import { RPC_URL, TESTNET } from "./_history/config.mjs";
+import { RPC_URLS, TESTNET } from "./_history/config.mjs";
 import { createHistoryRpc, serveHttp } from "./_history/protocol.mjs";
 import { createNeonStore } from "./_history/store-neon.mjs";
 import { createRpcSource } from "./_history/archiver.mjs";
@@ -9,7 +9,7 @@ import { createRpcSource } from "./_history/archiver.mjs";
 let rpc = null;
 function app() {
   if (rpc) return rpc;
-  const upstream = createRpcSource({ url: RPC_URL });
+  const upstream = createRpcSource({ urls: RPC_URLS });
   let store;
   try { store = createNeonStore({ databaseUrl: process.env.DATABASE_URL, key: TESTNET.key }); }
   catch { store = { state: async () => null }; } // not configured: always "not ready"

@@ -84,6 +84,64 @@ export async function fetchRetry(fetchImpl, url, init, tries = 4) {
   }
 }
 
+export const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
+const MAX_RPC_ENDPOINTS = 5;
+
+/** An RPC URL setting: one URL or a comma-separated list in order of preference (https, or http on loopback). */
+export function parseRpcUrls(value, fallback) {
+  const urls = String(value ?? "").split(",").map((u) => u.trim()).filter(Boolean);
+  if (!urls.length) return [fallback];
+  if (urls.length > MAX_RPC_ENDPOINTS) throw new Error(`at most ${MAX_RPC_ENDPOINTS} RPC URLs`);
+  for (const u of urls) {
+    const url = new URL(u);
+    const loopback = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+    if ((url.protocol !== "https:" && !loopback) || url.username || url.password) throw new Error("RPC URLs must be https with no credentials");
+  }
+  return [...new Set(urls)];
+}
+
+/**
+ * Stellar RPC over one or more endpoints. A call goes to the endpoint that last
+ * answered, then the others in order, on a network error, 5xx or 429; any
+ * other answer (including a JSON-RPC error) is final. With several endpoints
+ * each is asked for its network passphrase before first use, and one on
+ * another network is never used. Returns the fetch Response.
+ */
+export function createRpcPool({ urls, expectedPassphrase = TESTNET_PASSPHRASE, fetchImpl = fetch, timeoutMs = 30_000, tries } = {}) {
+  const retries = tries ?? (urls.length > 1 ? 2 : 4);
+  const state = urls.map(() => "unchecked"); // unchecked | ok | wrong-network
+  let active = 0;
+  const init = (body) => ({ method: "POST", headers: { "content-type": "application/json" }, body, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
+  const transient = (r) => r.status >= 500 || r.status === 429;
+  async function post(body) {
+    let last = null;
+    for (let off = 0; off < urls.length; off++) {
+      const i = (active + off) % urls.length;
+      if (urls.length > 1) {
+        if (state[i] === "wrong-network") continue;
+        if (state[i] === "unchecked") {
+          try {
+            const r = await fetchRetry(fetchImpl, urls[i], init(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getNetwork" })), retries);
+            if (transient(r)) continue;
+            const passphrase = (await r.json())?.result?.passphrase;
+            state[i] = passphrase === expectedPassphrase ? "ok" : "wrong-network";
+            if (state[i] === "wrong-network") continue;
+          } catch { continue; }
+        }
+      }
+      try {
+        const r = await fetchRetry(fetchImpl, urls[i], init(body), retries);
+        if (transient(r)) { last = r; continue; }
+        active = i;
+        return r;
+      } catch { /* try the next endpoint */ }
+    }
+    if (last) return last;
+    throw new Error("no Stellar RPC endpoint answered");
+  }
+  return { post, active: () => urls[active] };
+}
+
 /** Reads ledgers from a data lake over HTTPS, with a small in-memory cache. */
 export class Lake {
   constructor({ baseUrl, fetchImpl = fetch, cacheSize = 4096 }) {
