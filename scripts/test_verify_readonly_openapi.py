@@ -11,7 +11,7 @@ SPEC = (ROOT / "api/openapi.yaml").read_text()
 
 class ReadOnlyOpenApiTests(unittest.TestCase):
     def test_published_spec_is_read_only(self):
-        self.assertEqual(verify(SPEC), 9)
+        self.assertEqual(verify(SPEC), 10)
 
     def test_a_write_method_is_rejected(self):
         bad = SPEC.replace("  /v1/network:\n    get:", "  /v1/network:\n    post:", 1)

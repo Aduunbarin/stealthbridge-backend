@@ -99,6 +99,7 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `GET /v1/diagnostics` | Dependency diagnostics without secrets or SQL errors |
 | `GET /v1/diagnostics/features` | Which features this deployment can actually run, from schema and configuration evidence |
 | `GET /v1/network` | Latest Testnet ledger, from RPC |
+| `GET /v1/relay/private/status` | Hidden-sender relay health: configured, channel count, channels under the top-up threshold, lowest channel balance, last-24-hour fees against the daily budget. Counts and XLM only, never addresses |
 | `GET /v1/wallet/classic-recipient/{address}` | Does a `G…` or `M…` account exist on Testnet (never ownership or asset acceptance) |
 | `GET /v1/wallet/recipient/{address}` | Is a `C…` or `W…` contract instance live (never a smart-wallet or authority claim) |
 | `GET /v1/transactions/{hash}` | Transaction status, ledger and close time from RPC: the only source for "confirmed" |

@@ -126,6 +126,7 @@ async fn limit_public_rpc_reads(
         || path == "/v1/governance/code"
         || path == "/v1/governance/release"
         || path == "/v1/network"
+        || path == crate::private_relay::STATUS_PATH
         || (path.starts_with("/v1/wallet/contracts/")
             || path.starts_with("/v1/wallet/recipient/")
             || path.starts_with("/v1/wallet/classic-recipient/"))
@@ -1126,6 +1127,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/wallet/classic-recipient/{address}",
             get(public_classic_recipient_presence),
+        )
+        .route(
+            crate::private_relay::STATUS_PATH,
+            get(crate::private_relay::status),
         )
         .route(
             crate::private_relay::LEASE_PATH,

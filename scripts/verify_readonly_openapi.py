@@ -15,7 +15,8 @@ METHOD = re.compile(r"^    (get|post|put|patch|delete):\s*$")
 ROUTE = re.compile(r"^  (/[^\s:]+):\s*$")
 ALLOWED = {"/health", "/ready", "/internal/metrics", "/v1/network",
            "/v1/wallet/recipient/{address}", "/v1/wallet/classic-recipient/{address}",
-           "/v1/transactions/{hash}", "/v1/history/health", "/v1/history"}
+           "/v1/transactions/{hash}", "/v1/history/health", "/v1/history",
+           "/v1/relay/private/status"}
 # Reviewed exception: the SPP bootnode protocol is JSON-RPC over POST, but
 # read-only (getEvents/getLatestLedger over archived public chain data).
 READ_ONLY_RPC = {"/v1/history"}

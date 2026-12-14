@@ -128,6 +128,18 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/HistoryHealth"}
+  /v1/relay/private/status:
+    get:
+      operationId: privateRelayStatus
+      summary: Hidden-sender relay health for monitoring; counts and XLM amounts only, never addresses
+      responses:
+        "200":
+          description: Channel balances against the top-up threshold and the last 24 hours of relay fees against the daily budget
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RelayStatus"}
+        "502": {$ref: "#/components/responses/ApiError"}
+        "503": {$ref: "#/components/responses/ApiError"}
 components:
   securitySchemes:
     OrganizationReadBearer:
@@ -160,6 +172,19 @@ components:
         archivedTip: {type: [integer, "null"], description: Every followed event up to this ledger is archived}
         rpcOldest: {type: [integer, "null"]}
         lagLedgers: {type: [integer, "null"]}
+    RelayStatus:
+      type: object
+      required: [configured, network, channels, channelsBelowThreshold, lowBalanceThresholdXlm, lowestChannelBalanceXlm, spentLast24hXlm, dailyBudgetXlm, observedAtUnix]
+      properties:
+        configured: {type: boolean, description: A relayer key is configured}
+        network: {type: string, enum: [testnet, local, unavailable]}
+        channels: {type: integer}
+        channelsBelowThreshold: {type: integer, description: Channels under the top-up threshold, including channels not yet created}
+        lowBalanceThresholdXlm: {type: number}
+        lowestChannelBalanceXlm: {type: [number, "null"]}
+        spentLast24hXlm: {type: number, description: Fees of relayed transactions signed in the last 24 hours}
+        dailyBudgetXlm: {type: number}
+        observedAtUnix: {type: integer}
     ErrorEnvelope:
       type: object
       required: [error, trace_id]

@@ -48,6 +48,7 @@ use stellar_xdr::{
 pub const LEASE_PATH: &str = "/v1/relay/private/lease";
 pub const SIGN_PATH: &str = "/v1/relay/private/sign";
 pub const RELEASE_PATH: &str = "/v1/relay/private/release";
+pub const STATUS_PATH: &str = "/v1/relay/private/status";
 const DOMAIN: &str = "stealthbridge-private-relay-v1";
 
 /// Plain shielded pools in the privacy lock (stealthbridge-contracts
@@ -440,6 +441,132 @@ pub fn top_up_tx(temp: [u8; 32], seq: i64, channel: [u8; 32]) -> stellar_xdr::Tr
         .expect("one operation"),
         ext: stellar_xdr::TransactionExt::V0,
     }
+}
+
+// ------------------------------------------------------------- status
+
+const STROOPS_PER_XLM: f64 = 10_000_000.0;
+
+/// Channels under the top-up threshold and the lowest balance, in stroops.
+/// A channel that does not exist yet counts as an empty one.
+pub fn channel_health(balances: &[Option<i64>]) -> (usize, Option<i64>) {
+    let below = balances
+        .iter()
+        .filter(|b| b.unwrap_or(0) < LOW_BALANCE)
+        .count();
+    (below, balances.iter().map(|b| b.unwrap_or(0)).min())
+}
+
+/// What the public status says. Counts and XLM amounts only: never a channel
+/// address, an IP, a session or a transaction.
+pub fn status_body(
+    configured: bool,
+    network: &str,
+    channels: u32,
+    balances: &[Option<i64>],
+    spent: i64,
+    budget: i64,
+    observed_at: i64,
+) -> serde_json::Value {
+    let (below, lowest) = channel_health(balances);
+    json!({
+        "configured": configured,
+        "network": network,
+        "channels": channels,
+        "channelsBelowThreshold": below,
+        "lowBalanceThresholdXlm": LOW_BALANCE as f64 / STROOPS_PER_XLM,
+        "lowestChannelBalanceXlm": lowest.map(|l| l as f64 / STROOPS_PER_XLM),
+        "spentLast24hXlm": spent as f64 / STROOPS_PER_XLM,
+        "dailyBudgetXlm": budget as f64 / STROOPS_PER_XLM,
+        "observedAtUnix": observed_at,
+    })
+}
+
+/// Balances of the channel accounts in one RPC call; `None` for a channel
+/// that does not exist yet.
+async fn channel_balances(
+    state: &AppState,
+    relayer: &SigningKey,
+) -> Result<Vec<Option<i64>>, &'static str> {
+    let keys: Vec<[u8; 32]> = (0..channel_count())
+        .map(|i| channel_key(relayer, i).verifying_key().to_bytes())
+        .collect();
+    let mut ledger_keys = Vec::with_capacity(keys.len());
+    for k in &keys {
+        let lk = stellar_xdr::LedgerKey::Account(stellar_xdr::LedgerKeyAccount {
+            account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(*k))),
+        })
+        .to_xdr(Limits::none())
+        .map_err(|_| "RELAY_UNAVAILABLE")?;
+        ledger_keys.push(relayer::b64(&lk));
+    }
+    let reply = state
+        .rpc_with_params("getLedgerEntries", Some(json!({ "keys": ledger_keys })))
+        .await
+        .map_err(|_| "NETWORK_UNAVAILABLE")?;
+    let mut found: std::collections::HashMap<[u8; 32], i64> = std::collections::HashMap::new();
+    for entry in reply["entries"].as_array().into_iter().flatten() {
+        let raw = crate::b64::decode_base64_bounded(entry["xdr"].as_str().unwrap_or(""), 8192)
+            .map_err(|_| "NETWORK_UNAVAILABLE")?;
+        if let Ok(stellar_xdr::LedgerEntryData::Account(a)) =
+            stellar_xdr::LedgerEntryData::from_xdr(&raw, Limits::len(raw.len()))
+        {
+            let AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(id))) = a.account_id;
+            found.insert(id, a.balance);
+        }
+    }
+    Ok(keys.iter().map(|k| found.get(k).copied()).collect())
+}
+
+/// Public, read-only relay health for monitoring.
+pub async fn status(State(state): State<Arc<AppState>>) -> Response {
+    let observed_at = now();
+    let budget = daily_budget();
+    let relayer = std::env::var("STEALTHBRIDGE_RELAYER_SECRET")
+        .ok()
+        .and_then(|s| relayer::relayer_key(&s));
+    let body = match relayer {
+        None => status_body(false, "unavailable", 0, &[], 0, budget, observed_at),
+        Some(relayer) => {
+            let network = match relayer::network_passphrase(&state).await {
+                Ok(p) if p == relayer::TESTNET_PASSPHRASE => "testnet",
+                Ok(_) => "local",
+                Err(relayer::RelayError::NotTestnet) => "unavailable",
+                Err(_) => return fail("NETWORK_UNAVAILABLE", StatusCode::BAD_GATEWAY),
+            };
+            let balances = match channel_balances(&state, &relayer).await {
+                Ok(b) => b,
+                Err(code) => return fail(code, StatusCode::BAD_GATEWAY),
+            };
+            let Some(db) = state.db.as_ref() else {
+                return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let spent = sqlx::query_scalar::<_, i64>(
+                "SELECT coalesce(sum(fee), 0)::bigint FROM private_relay_jobs
+                 WHERE created_at > now() - interval '1 day'",
+            )
+            .fetch_one(db)
+            .await;
+            let Ok(spent) = spent else {
+                return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
+            };
+            status_body(
+                true,
+                network,
+                channel_count(),
+                &balances,
+                spent,
+                budget,
+                observed_at,
+            )
+        }
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -859,6 +986,29 @@ mod tests {
         assert!(matches!(tx.source_account, MuxedAccount::Ed25519(Uint256(k)) if k == [1; 32]));
         // The relay's own check would never sign it.
         assert_eq!(check(tx), Err("SOURCE_NOT_CHANNEL"));
+    }
+
+    #[test]
+    fn status_counts_low_and_missing_channels_and_never_names_one() {
+        let (below, lowest) = channel_health(&[Some(5_000_000_000), Some(LOW_BALANCE - 1), None]);
+        assert_eq!((below, lowest), (2, Some(0)));
+        assert_eq!(channel_health(&[Some(LOW_BALANCE)]), (0, Some(LOW_BALANCE)));
+        assert_eq!(channel_health(&[]), (0, None));
+        let body = status_body(
+            true,
+            "testnet",
+            2,
+            &[Some(25_000_000_000), Some(1_500_000_000)],
+            125_000_000,
+            10_000_000_000,
+            7,
+        );
+        assert_eq!(body["channelsBelowThreshold"], 0);
+        assert_eq!(body["lowestChannelBalanceXlm"], 150.0);
+        assert_eq!(body["spentLast24hXlm"], 12.5);
+        assert_eq!(body["dailyBudgetXlm"], 1000.0);
+        let text = body.to_string();
+        assert!(!text.contains("\"G") && !text.contains("\"channel\":"));
     }
 
     #[test]
