@@ -85,6 +85,43 @@ pub const TESTNET_POOLS: [(&str, &str, &str); 4] = [
     ),
 ];
 
+/// StealthBridge's personal passkey account profile (`personal-passkey-v1`,
+/// stealthbridge-contracts deployments/testnet/personal-passkey-account.v1.json,
+/// contracts 7cba6a8): OpenZeppelin stellar-accounts v0.8.0 with every rule
+/// bound in the constructor. Account WASM (rebuilt from source in CI).
+pub const PASSKEY_ACCOUNT_WASM: &str =
+    "a1ee8e73f66539f0f4925f779d302872f4421e95f2836895b1373a97084aa40c";
+/// The profile's WebAuthn verifier instance and its WASM.
+pub const PASSKEY_VERIFIER: &str = "CCNIIIKIXH7N535W2NHCVGOY34LBROUTAW2H3CPSRRSJ7JDN6JSEM7Y6";
+pub const PASSKEY_VERIFIER_WASM: &str =
+    "f48793705a22abbf50a43e979b433af806be289ffef0a9e00374662d0809ed94";
+/// The profile's spending-limit policy instance and its WASM.
+pub const PASSKEY_POLICY: &str = "CBPEVGBQFW2FDHACDFJVIAHEYFVZII67DA6M7UUI2QDGG5A3DDB5MBR4";
+pub const PASSKEY_POLICY_WASM: &str =
+    "97499cca6c5df0f84210a9c8442e29ff504468fc925c65fa16c8ec5c8d00beaf";
+/// Every locked pool runs this pool WASM (privacy lock v2, upstream 2026-12-01 deployment).
+pub const PASSKEY_POOL_WASM: &str =
+    "12f113fd0c65d9270b2b0d1f140228ceaa2534fa2f8da595336aa4db96848fa1";
+/// The locked pools and their tokens, in constructor order (XLM, EURC, USDC).
+pub const PASSKEY_POOLS: [(&str, &str); 3] = [
+    (
+        "CCVQ542UHTVJ7IMRH4A4X5IPPY5FTOHONQLFXBKRAOTSQBIIBW7RR3ZI",
+        "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+    ),
+    (
+        "CC3ON5MXB3BC6GIOUG55XKGZWOI6J7D62FROSO7ELUNPP6R2AQMJHLXZ",
+        "CCUUDM434BMZMYWYDITHFXHDMIVTGGD6T2I5UKNX5BSLXLW7HVR4MCGZ",
+    ),
+    (
+        "CAUNYGM7IKHPSSORJ2Z5WJMN27PWDTCXVLOWJIS4PVS7UXX3CF27O2QC",
+        "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    ),
+];
+/// Daily-limit window (ledgers) and the highest daily limit per token the
+/// relay sponsors an account with (100 units at 7 decimals, the Testnet profile).
+pub const PASSKEY_PERIOD_LEDGERS: u32 = 17_280;
+pub const PASSKEY_MAX_DAILY_LIMIT: i128 = 1_000_000_000;
+
 /// Wallet self-calls the reference proxy sponsors (account management + execute).
 pub const WALLET_FUNCTIONS: [&str; 11] = [
     "execute",
@@ -118,6 +155,45 @@ pub struct Policy {
     pub deployers: Vec<[u8; 32]>,
     pub verifiers: Vec<[u8; 32]>,
     pub pools: Vec<PoolRule>,
+    /// The personal passkey account profile, if sponsored.
+    pub passkey: Option<PasskeyProfile>,
+}
+
+/// What a `personal-passkey-v1` account must be built with, and may do.
+#[derive(Clone, Debug)]
+pub struct PasskeyProfile {
+    pub account_wasm: [u8; 32],
+    pub verifier: [u8; 32],
+    pub verifier_wasm: [u8; 32],
+    pub policy: [u8; 32],
+    pub policy_wasm: [u8; 32],
+    /// The locked pools in constructor order; `wasm` is the pool WASM.
+    pub pools: Vec<PoolRule>,
+    pub period_ledgers: u32,
+    pub max_daily_limit: i128,
+}
+
+impl PasskeyProfile {
+    pub fn testnet() -> Self {
+        let pool_wasm = hex32(PASSKEY_POOL_WASM).expect("pinned pool wasm");
+        Self {
+            account_wasm: hex32(PASSKEY_ACCOUNT_WASM).expect("pinned account wasm"),
+            verifier: contract_bytes(PASSKEY_VERIFIER).expect("pinned verifier"),
+            verifier_wasm: hex32(PASSKEY_VERIFIER_WASM).expect("pinned verifier wasm"),
+            policy: contract_bytes(PASSKEY_POLICY).expect("pinned policy"),
+            policy_wasm: hex32(PASSKEY_POLICY_WASM).expect("pinned policy wasm"),
+            pools: PASSKEY_POOLS
+                .iter()
+                .map(|(pool, token)| PoolRule {
+                    pool: contract_bytes(pool).expect("pinned pool"),
+                    token: contract_bytes(token).expect("pinned token"),
+                    wasm: pool_wasm,
+                })
+                .collect(),
+            period_ledgers: PASSKEY_PERIOD_LEDGERS,
+            max_daily_limit: PASSKEY_MAX_DAILY_LIMIT,
+        }
+    }
 }
 
 /// A shielded pool the relay may sponsor `transact` on.
@@ -186,7 +262,14 @@ impl Policy {
             } else {
                 vec![]
             },
+            passkey: personal_rail_enabled_on_testnet().then(PasskeyProfile::testnet),
         }
+    }
+
+    /// The policy for the network the RPC reports: Testnet (or an explicitly
+    /// allowed local network) only. Mainnet gets nothing.
+    pub fn for_network(passphrase: &str) -> Option<Self> {
+        relayer::allowed_network(passphrase).then(Self::testnet)
     }
 }
 
@@ -307,6 +390,13 @@ pub fn classify(
         return Err(Reject::Invalid("AUTH_COUNT"));
     }
     match func {
+        HostFunction::CreateContractV2(deploy)
+            if p.passkey.as_ref().is_some_and(|pp| {
+                matches!(&deploy.executable, ContractExecutable::Wasm(Hash(w)) if *w == pp.account_wasm)
+            }) =>
+        {
+            classify_passkey_deploy(deploy, auth, p.passkey.as_ref().expect("checked"))
+        }
         HostFunction::CreateContractV2(deploy) => {
             let [entry] = auth else {
                 return Err(Reject::Forbidden("DEPLOY_AUTH_COUNT"));
@@ -347,7 +437,15 @@ pub fn classify(
             })
         }
         HostFunction::InvokeContract(call) if sym_fn(call) == Some("transact") => {
-            classify_pool_transact(call, auth, p)
+            match &p.passkey {
+                Some(pp)
+                    if contract_of(&call.contract_address)
+                        .is_some_and(|c| pp.pools.iter().any(|r| r.pool == c)) =>
+                {
+                    classify_pool_transact(call, auth, &pp.pools, Some(pp.account_wasm))
+                }
+                _ => classify_pool_transact(call, auth, &p.pools, None),
+            }
         }
         HostFunction::InvokeContract(call) if sym_fn(call) == Some("transfer") => {
             let [entry] = auth else {
@@ -423,17 +521,20 @@ pub(crate) fn ext_amount_of(ext_data: &ScVal) -> Option<i128> {
 /// oz-passkey-pool-authorization.v1.json). A deposit carries one nested
 /// `transfer(wallet -> pool, ext_amount)` on the pool's own token; a shielded
 /// transfer or withdrawal carries none. Proof validity is left to simulation.
+///
+/// `wallet_code`: the sender must run exactly this account WASM (the passkey
+/// profile, whose pools are its own); otherwise any allowlisted account WASM.
 fn classify_pool_transact(
     call: &InvokeContractArgs,
     auth: &[SorobanAuthorizationEntry],
-    p: &Policy,
+    pools: &[PoolRule],
+    wallet_code: Option<[u8; 32]>,
 ) -> Result<Plan, Reject> {
-    if p.pools.is_empty() {
+    if pools.is_empty() {
         return Err(Reject::Forbidden("PRIVACY_RAIL_UNAVAILABLE"));
     }
     let pool = contract_of(&call.contract_address).ok_or(Reject::Forbidden("POOL_NOT_ALLOWED"))?;
-    let rule = p
-        .pools
+    let rule = pools
         .iter()
         .find(|r| r.pool == pool)
         .ok_or(Reject::Forbidden("POOL_NOT_ALLOWED"))?;
@@ -480,11 +581,145 @@ fn classify_pool_transact(
     } else if !root.sub_invocations.is_empty() {
         return Err(Reject::Forbidden("POOL_UNEXPECTED_SUBCALL"));
     }
+    Ok(match wallet_code {
+        Some(w) => Plan {
+            kind: "pool",
+            wallets: vec![],
+            tokens: vec![rule.token],
+            code: vec![(pool, rule.wasm), (wallet, w)],
+        },
+        None => Plan {
+            kind: "pool",
+            wallets: vec![wallet],
+            tokens: vec![rule.token],
+            code: vec![(pool, rule.wasm)],
+        },
+    })
+}
+
+fn bytes_of(v: &ScVal) -> Option<&[u8]> {
+    match v {
+        ScVal::Bytes(b) => Some(b.0.as_slice()),
+        _ => None,
+    }
+}
+
+fn account_of(a: &ScAddress) -> Option<[u8; 32]> {
+    match a {
+        ScAddress::Account(stellar_xdr::AccountId(
+            stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(b)),
+        )) => Some(*b),
+        _ => None,
+    }
+}
+
+/// A `LockedPool { pool, token }` struct value.
+fn locked_pool(v: &ScVal) -> Option<([u8; 32], [u8; 32])> {
+    let ScVal::Map(Some(m)) = v else { return None };
+    let [p, t] = m.0.as_slice() else { return None };
+    if sym(&p.key) != Some("pool") || sym(&t.key) != Some("token") {
+        return None;
+    }
+    match (&p.val, &t.val) {
+        (ScVal::Address(pool), ScVal::Address(token)) => {
+            Some((contract_of(pool)?, contract_of(token)?))
+        }
+        _ => None,
+    }
+}
+
+/// Deployment of a `personal-passkey-v1` account. The constructor must be
+/// exactly the profile's: one passkey (P-256 point ‖ credential id, salt =
+/// sha256(credential id)), the profile's verifier and policy, the guardian,
+/// every locked pool and token in order with the pinned pool code, a daily
+/// limit per token within the profile's, and the profile's period. The
+/// deployer is the guardian itself, authorising exactly this deployment.
+fn classify_passkey_deploy(
+    deploy: &stellar_xdr::CreateContractArgsV2,
+    auth: &[SorobanAuthorizationEntry],
+    pp: &PasskeyProfile,
+) -> Result<Plan, Reject> {
+    let ContractIdPreimage::Address(pre) = &deploy.contract_id_preimage else {
+        return Err(Reject::Forbidden("DEPLOY_PREIMAGE"));
+    };
+    let deployer = account_of(&pre.address).ok_or(Reject::Forbidden("DEPLOYER_NOT_ALLOWED"))?;
+    let [key, ScVal::Address(verifier), ScVal::Address(guardian), ScVal::Vec(Some(pools)), pool_wasm, ScVal::Address(policy), ScVal::Map(Some(limits)), ScVal::U32(period)] =
+        deploy.constructor_args.as_slice()
+    else {
+        return Err(Reject::Forbidden("DEPLOY_CONSTRUCTOR_INVALID"));
+    };
+    let key = bytes_of(key).ok_or(Reject::Forbidden("DEPLOY_KEY_INVALID"))?;
+    if key.len() <= 65 || key.len() > 256 || key[0] != 0x04 {
+        return Err(Reject::Forbidden("DEPLOY_KEY_INVALID"));
+    }
+    let salt: [u8; 32] = Sha256::digest(&key[65..]).into();
+    if salt != pre.salt.0 {
+        return Err(Reject::Forbidden("DEPLOY_SALT_MISMATCH"));
+    }
+    if contract_of(verifier) != Some(pp.verifier) {
+        return Err(Reject::Forbidden("DEPLOY_VERIFIER_NOT_ALLOWED"));
+    }
+    if account_of(guardian) != Some(deployer) {
+        return Err(Reject::Forbidden("DEPLOYER_NOT_GUARDIAN"));
+    }
+    let locked: Option<Vec<_>> = pools.0.iter().map(locked_pool).collect();
+    let expected: Vec<_> = pp.pools.iter().map(|r| (r.pool, r.token)).collect();
+    if locked.as_ref() != Some(&expected) {
+        return Err(Reject::Forbidden("DEPLOY_POOLS_NOT_ALLOWED"));
+    }
+    if bytes_of(pool_wasm) != Some(pp.pools[0].wasm.as_slice()) {
+        return Err(Reject::Forbidden("DEPLOY_POOL_CODE"));
+    }
+    if contract_of(policy) != Some(pp.policy) {
+        return Err(Reject::Forbidden("DEPLOY_POLICY_NOT_ALLOWED"));
+    }
+    let mut tokens: Vec<[u8; 32]> = pp.pools.iter().map(|r| r.token).collect();
+    tokens.sort();
+    tokens.dedup();
+    let mut seen: Vec<[u8; 32]> = Vec::new();
+    for e in limits.0.iter() {
+        let token = match &e.key {
+            ScVal::Address(a) => contract_of(a),
+            _ => None,
+        };
+        let limit = match &e.val {
+            ScVal::I128(v) => Some((i128::from(v.hi) << 64) | i128::from(v.lo)),
+            _ => None,
+        };
+        match (token, limit) {
+            (Some(t), Some(l))
+                if tokens.contains(&t)
+                    && !seen.contains(&t)
+                    && l > 0
+                    && l <= pp.max_daily_limit =>
+            {
+                seen.push(t)
+            }
+            _ => return Err(Reject::Forbidden("DEPLOY_LIMITS_INVALID")),
+        }
+    }
+    if seen.len() != tokens.len() || *period != pp.period_ledgers {
+        return Err(Reject::Forbidden("DEPLOY_LIMITS_INVALID"));
+    }
+    let [entry] = auth else {
+        return Err(Reject::Forbidden("DEPLOY_AUTH_COUNT"));
+    };
+    let SorobanCredentials::Address(c) = &entry.credentials else {
+        return Err(Reject::Forbidden("DEPLOY_CREDENTIALS"));
+    };
+    let root = &entry.root_invocation;
+    let same = matches!(&root.function,
+        SorobanAuthorizedFunction::CreateContractV2HostFn(a) if xdr_eq(a, deploy));
+    if account_of(&c.address) != Some(deployer) || !root.sub_invocations.is_empty() || !same {
+        return Err(Reject::Forbidden("DEPLOY_AUTH_MISMATCH"));
+    }
+    let mut code = vec![(pp.verifier, pp.verifier_wasm), (pp.policy, pp.policy_wasm)];
+    code.extend(pp.pools.iter().map(|r| (r.pool, r.wasm)));
     Ok(Plan {
-        kind: "pool",
-        wallets: vec![wallet],
-        tokens: vec![rule.token],
-        code: vec![(pool, rule.wasm)],
+        kind: "deploy",
+        wallets: vec![],
+        tokens: vec![],
+        code,
     })
 }
 
@@ -547,7 +782,18 @@ async fn confirm_on_chain(
     for (contract, wasm) in &plan.code {
         match executable(state, *contract).await {
             Ok(Some(ContractExecutable::Wasm(Hash(h)))) if &h == wasm => {}
-            Ok(_) => return Err(("POOL_CODE_CHANGED", StatusCode::FORBIDDEN)),
+            Ok(_) => {
+                let is_pool = p.pools.iter().any(|r| r.pool == *contract)
+                    || p.passkey
+                        .as_ref()
+                        .is_some_and(|pp| pp.pools.iter().any(|r| r.pool == *contract));
+                let code = if is_pool {
+                    "POOL_CODE_CHANGED"
+                } else {
+                    "CONTRACT_CODE_NOT_ALLOWED"
+                };
+                return Err((code, StatusCode::FORBIDDEN));
+            }
             Err(_) => return Err(("NETWORK_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE)),
         }
     }
@@ -687,10 +933,9 @@ pub async fn relay(
         Ok(p) => p,
         Err(_) => return fail("NETWORK_UNAVAILABLE", StatusCode::BAD_GATEWAY),
     };
-    if passphrase != crate::relayer::TESTNET_PASSPHRASE && !relayer::local_network_allowed() {
+    let Some(policy) = Policy::for_network(&passphrase) else {
         return fail("NETWORK_NOT_ALLOWED", StatusCode::FORBIDDEN);
-    }
-    let policy = Policy::testnet();
+    };
     let plan = match classify(&func, &auth, &policy) {
         Ok(p) => p,
         Err(Reject::Invalid(c)) => return fail(c, StatusCode::BAD_REQUEST),
@@ -744,6 +989,31 @@ pub async fn relay(
         }
     };
     let hash = relayer::transaction_hash(&ready, &passphrase);
+    // Same hourly limits and daily budget as the hidden-sender relay.
+    let client_ip = headers
+        .get("x-stealthbridge-client-ip")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 64);
+    let secret = state.account_bridge_secret.clone().unwrap_or_default();
+    if let Err(code) = crate::private_relay::admit_account_relay(
+        db,
+        secret.as_ref(),
+        &account,
+        client_ip,
+        &format!("oz-relay:{nonce}"),
+        &hash,
+        i64::from(ready.fee),
+    )
+    .await
+    {
+        lock.release().await;
+        let status = if code == "RELAY_UNAVAILABLE" {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        return fail(code, status);
+    }
     let envelope = relayer::sign(ready, &passphrase, &key);
     let outcome = relayer::send_envelope(&state, &envelope).await;
     lock.release().await;
@@ -787,6 +1057,7 @@ mod tests {
             deployers: vec![shared_deployer()],
             verifiers: vec![[0x77; 32]],
             pools: vec![],
+            passkey: None,
         }
     }
     fn entry(addr: ScAddress, f: SorobanAuthorizedFunction, v2: bool) -> SorobanAuthorizationEntry {
@@ -1308,5 +1579,416 @@ mod tests {
             hex::encode(pools[0].wasm),
             "830977a55b6e28ba8388fde5e4ffaa67dba6bbaca5e9d4cd94c2f644bb4c41fb"
         );
+    }
+
+    // ---------------------------------------------- personal passkey profile
+
+    fn fixture(name: &str) -> Value {
+        let raw = match name {
+            "deploy" => include_str!("../tests/fixtures/passkey-deploy.testnet.json"),
+            _ => include_str!("../tests/fixtures/passkey-shield.testnet.json"),
+        };
+        serde_json::from_str(raw).unwrap()
+    }
+
+    /// The guardian-authorised deployment that Stellar Testnet accepted (tx 8434c6a2…).
+    fn real_passkey_deploy() -> (stellar_xdr::CreateContractArgsV2, SorobanAuthorizationEntry) {
+        let v = fixture("deploy");
+        let HostFunction::CreateContractV2(d) =
+            decode::<HostFunction>(v["func"].as_str().unwrap()).unwrap()
+        else {
+            panic!("not a deployment")
+        };
+        (d, decode(v["auth"][0].as_str().unwrap()).unwrap())
+    }
+
+    /// The passkey-signed shield that Stellar Testnet accepted (tx 72bc2dc8…).
+    fn real_passkey_shield() -> (InvokeContractArgs, SorobanAuthorizationEntry) {
+        let v = fixture("shield");
+        let TransactionEnvelope::Tx(env) =
+            decode::<TransactionEnvelope>(v["envelopeXdr"].as_str().unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        let OperationBody::InvokeHostFunction(op) = &env.tx.operations[0].body else {
+            panic!()
+        };
+        let HostFunction::InvokeContract(call) = &op.host_function else {
+            panic!()
+        };
+        (call.clone(), op.auth[0].clone())
+    }
+
+    fn deploy_with(
+        d: &stellar_xdr::CreateContractArgsV2,
+        a: &SorobanAuthorizationEntry,
+    ) -> Result<Plan, Reject> {
+        let mut a = a.clone();
+        a.root_invocation.function = SorobanAuthorizedFunction::CreateContractV2HostFn(d.clone());
+        classify(
+            &HostFunction::CreateContractV2(d.clone()),
+            &[a],
+            &Policy::testnet(),
+        )
+    }
+
+    fn arg(d: &mut stellar_xdr::CreateContractArgsV2, i: usize, v: ScVal) {
+        let mut args = d.constructor_args.to_vec();
+        args[i] = v;
+        d.constructor_args = args.try_into().unwrap();
+    }
+
+    #[test]
+    fn passkey_profile_matches_the_contracts_manifest() {
+        let pp = PasskeyProfile::testnet();
+        assert_eq!(hex::encode(pp.account_wasm), PASSKEY_ACCOUNT_WASM);
+        assert_eq!(pp.pools.len(), 3);
+        assert!(pp
+            .pools
+            .iter()
+            .all(|r| hex::encode(r.wasm) == PASSKEY_POOL_WASM));
+        // The profile's pools are the lock's current pools, the hidden-sender relay's set.
+        for (i, r) in pp.pools.iter().enumerate() {
+            assert_eq!(
+                r.pool,
+                contract_bytes(crate::private_relay::PRIVATE_POOLS[i]).unwrap()
+            );
+        }
+        assert!(Policy::testnet().passkey.is_some());
+    }
+
+    #[test]
+    fn real_testnet_passkey_deployment_is_sponsorable() {
+        let (d, a) = real_passkey_deploy();
+        let plan = classify(&HostFunction::CreateContractV2(d), &[a], &Policy::testnet()).unwrap();
+        let pp = PasskeyProfile::testnet();
+        assert_eq!(plan.kind, "deploy");
+        assert_eq!(plan.code[0], (pp.verifier, pp.verifier_wasm));
+        assert_eq!(plan.code[1], (pp.policy, pp.policy_wasm));
+        assert_eq!(plan.code.len(), 5);
+    }
+
+    #[test]
+    fn passkey_deployment_refusals() {
+        let (d0, a) = real_passkey_deploy();
+        let pp = PasskeyProfile::testnet();
+        let check = |edit: &dyn Fn(&mut stellar_xdr::CreateContractArgsV2), code: &'static str| {
+            let mut d = d0.clone();
+            edit(&mut d);
+            assert_eq!(deploy_with(&d, &a), Err(Reject::Forbidden(code)), "{code}");
+        };
+        // Wrong account WASM: not the profile, and not the shared kit account either.
+        check(
+            &|d| d.executable = ContractExecutable::Wasm(Hash([0xAB; 32])),
+            "DEPLOY_WASM_NOT_ALLOWED",
+        );
+        // Wrong verifier, policy or pool code.
+        check(
+            &|d| arg(d, 1, ScVal::Address(c(0x77))),
+            "DEPLOY_VERIFIER_NOT_ALLOWED",
+        );
+        check(
+            &|d| arg(d, 5, ScVal::Address(c(0x78))),
+            "DEPLOY_POLICY_NOT_ALLOWED",
+        );
+        check(
+            &|d| {
+                arg(
+                    d,
+                    4,
+                    ScVal::Bytes(ScBytes(BytesM::try_from(vec![0u8; 32]).unwrap())),
+                )
+            },
+            "DEPLOY_POOL_CODE",
+        );
+        // An extra rule: one more pool, a missing pool, or pools reordered.
+        let ScVal::Vec(Some(pools)) = &d0.constructor_args[3] else {
+            panic!()
+        };
+        let mut extra = pools.0.to_vec();
+        extra.push(extra[0].clone());
+        check(
+            &|d| {
+                arg(
+                    d,
+                    3,
+                    ScVal::Vec(Some(ScVec(extra.clone().try_into().unwrap()))),
+                )
+            },
+            "DEPLOY_POOLS_NOT_ALLOWED",
+        );
+        let fewer: Vec<ScVal> = pools.0[1..].to_vec();
+        check(
+            &|d| {
+                arg(
+                    d,
+                    3,
+                    ScVal::Vec(Some(ScVec(fewer.clone().try_into().unwrap()))),
+                )
+            },
+            "DEPLOY_POOLS_NOT_ALLOWED",
+        );
+        let mut swapped = pools.0.to_vec();
+        swapped.swap(0, 1);
+        check(
+            &|d| {
+                arg(
+                    d,
+                    3,
+                    ScVal::Vec(Some(ScVec(swapped.clone().try_into().unwrap()))),
+                )
+            },
+            "DEPLOY_POOLS_NOT_ALLOWED",
+        );
+        // Limits: above the profile's, zero, an extra token, a missing token; another period.
+        let ScVal::Map(Some(limits)) = &d0.constructor_args[6] else {
+            panic!()
+        };
+        for (i, v) in [(0usize, pp.max_daily_limit + 1), (1, 0)] {
+            let mut m = limits.0.to_vec();
+            m[i].val = ScVal::I128(stellar_xdr::Int128Parts {
+                hi: 0,
+                lo: v as u64,
+            });
+            check(
+                &|d| arg(d, 6, ScVal::Map(Some(ScMap(m.clone().try_into().unwrap())))),
+                "DEPLOY_LIMITS_INVALID",
+            );
+        }
+        let mut m = limits.0.to_vec();
+        m.push(stellar_xdr::ScMapEntry {
+            key: ScVal::Address(c(0x99)),
+            val: m[0].val.clone(),
+        });
+        check(
+            &|d| arg(d, 6, ScVal::Map(Some(ScMap(m.clone().try_into().unwrap())))),
+            "DEPLOY_LIMITS_INVALID",
+        );
+        let m: Vec<_> = limits.0[1..].to_vec();
+        check(
+            &|d| arg(d, 6, ScVal::Map(Some(ScMap(m.clone().try_into().unwrap())))),
+            "DEPLOY_LIMITS_INVALID",
+        );
+        check(&|d| arg(d, 7, ScVal::U32(1)), "DEPLOY_LIMITS_INVALID");
+        // A key whose credential id doesn't give the salt; a guardian that isn't the deployer; a contract deployer.
+        check(
+            &|d| {
+                arg(
+                    d,
+                    0,
+                    ScVal::Bytes(ScBytes(
+                        BytesM::try_from([vec![4u8], vec![1u8; 64], b"x".to_vec()].concat())
+                            .unwrap(),
+                    )),
+                )
+            },
+            "DEPLOY_SALT_MISMATCH",
+        );
+        check(
+            &|d| arg(d, 2, ScVal::Address(g([5; 32]))),
+            "DEPLOYER_NOT_GUARDIAN",
+        );
+        check(
+            &|d| {
+                let ContractIdPreimage::Address(p) = &mut d.contract_id_preimage else {
+                    panic!()
+                };
+                p.address = c(0x44);
+            },
+            "DEPLOYER_NOT_ALLOWED",
+        );
+        // Fewer constructor arguments (another constructor shape).
+        check(
+            &|d| d.constructor_args = d.constructor_args[..7].to_vec().try_into().unwrap(),
+            "DEPLOY_CONSTRUCTOR_INVALID",
+        );
+        // Authorisation: another signer, another deployment, a sub-invocation, no entry.
+        let mut other = a.clone();
+        if let SorobanCredentials::Address(cred) = &mut other.credentials {
+            cred.address = g([5; 32]);
+        }
+        assert_eq!(
+            classify(
+                &HostFunction::CreateContractV2(d0.clone()),
+                &[other],
+                &Policy::testnet()
+            ),
+            Err(Reject::Forbidden("DEPLOY_AUTH_MISMATCH"))
+        );
+        let mut d_other = d0.clone();
+        let ScVal::Map(Some(m)) = &d0.constructor_args[6] else {
+            panic!()
+        };
+        let mut m = m.0.to_vec();
+        m[0].val = ScVal::I128(stellar_xdr::Int128Parts { hi: 0, lo: 5 });
+        arg(
+            &mut d_other,
+            6,
+            ScVal::Map(Some(ScMap(m.try_into().unwrap()))),
+        );
+        assert_eq!(
+            classify(
+                &HostFunction::CreateContractV2(d_other),
+                std::slice::from_ref(&a),
+                &Policy::testnet()
+            ),
+            Err(Reject::Forbidden("DEPLOY_AUTH_MISMATCH"))
+        );
+        let mut nested = a.clone();
+        nested.root_invocation.sub_invocations =
+            vec![nested.root_invocation.clone()].try_into().unwrap();
+        assert_eq!(
+            classify(
+                &HostFunction::CreateContractV2(d0.clone()),
+                &[nested],
+                &Policy::testnet()
+            ),
+            Err(Reject::Forbidden("DEPLOY_AUTH_MISMATCH"))
+        );
+        assert_eq!(
+            classify(
+                &HostFunction::CreateContractV2(d0.clone()),
+                &[a.clone(), a.clone()],
+                &Policy::testnet()
+            ),
+            Err(Reject::Forbidden("DEPLOY_AUTH_COUNT"))
+        );
+        let mut v2 = a.clone();
+        if let SorobanCredentials::Address(cred) = &v2.credentials {
+            v2.credentials = SorobanCredentials::AddressV2(cred.clone());
+        }
+        assert_eq!(
+            classify(
+                &HostFunction::CreateContractV2(d0.clone()),
+                &[v2],
+                &Policy::testnet()
+            ),
+            Err(Reject::Forbidden("DEPLOY_CREDENTIALS"))
+        );
+    }
+
+    #[test]
+    fn real_testnet_passkey_shield_is_sponsorable_as_that_account_only() {
+        let (call, a) = real_passkey_shield();
+        let plan = classify(
+            &HostFunction::InvokeContract(call.clone()),
+            std::slice::from_ref(&a),
+            &Policy::testnet(),
+        )
+        .unwrap();
+        let pp = PasskeyProfile::testnet();
+        let account =
+            contract_bytes("CC2SGIEGM2ZXJQSS5KSDPAK5XFZU6FIYU7X2HYMRH37BJCKWVUUYFXWS").unwrap();
+        assert_eq!(
+            plan,
+            Plan {
+                kind: "pool",
+                // Not "any allowlisted account": exactly the passkey profile's code.
+                wallets: vec![],
+                tokens: vec![pp.pools[0].token],
+                code: vec![
+                    (pp.pools[0].pool, pp.pools[0].wasm),
+                    (account, pp.account_wasm)
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn passkey_transact_refusals() {
+        let (call, a) = real_passkey_shield();
+        let p = Policy::testnet();
+        let run = |call: &InvokeContractArgs, a: &SorobanAuthorizationEntry| {
+            classify(
+                &HostFunction::InvokeContract(call.clone()),
+                std::slice::from_ref(a),
+                &p,
+            )
+        };
+        // The nested transfer goes elsewhere, or is of another token or amount.
+        let sub = |edit: &dyn Fn(&mut InvokeContractArgs)| {
+            let mut a = a.clone();
+            let mut subs = a.root_invocation.sub_invocations.to_vec();
+            let SorobanAuthorizedFunction::ContractFn(t) = &mut subs[0].function else {
+                panic!()
+            };
+            edit(t);
+            a.root_invocation.sub_invocations = subs.try_into().unwrap();
+            run(&call, &a)
+        };
+        let set = |t: &mut InvokeContractArgs, i: usize, v: ScVal| {
+            let mut args = t.args.to_vec();
+            args[i] = v;
+            t.args = args.try_into().unwrap();
+        };
+        assert_eq!(
+            sub(&|t| set(t, 1, ScVal::Address(g([5; 32])))),
+            Err(Reject::Forbidden("POOL_DEPOSIT_TRANSFER"))
+        );
+        assert_eq!(
+            sub(&|t| set(t, 1, ScVal::Address(c(0x60)))),
+            Err(Reject::Forbidden("POOL_DEPOSIT_TRANSFER"))
+        );
+        assert_eq!(
+            sub(&|t| t.contract_address =
+                ScAddress::Contract(ContractId(Hash(PasskeyProfile::testnet().pools[1].token)))),
+            Err(Reject::Forbidden("POOL_DEPOSIT_TRANSFER"))
+        );
+        assert_eq!(
+            sub(&|t| set(t, 2, ScVal::I128(stellar_xdr::Int128Parts { hi: 0, lo: 1 }))),
+            Err(Reject::Forbidden("POOL_DEPOSIT_TRANSFER"))
+        );
+        assert_eq!(
+            sub(&|t| t.function_name = ScSymbol(StringM::try_from("approve").unwrap())),
+            Err(Reject::Forbidden("POOL_DEPOSIT_TRANSFER"))
+        );
+        // An extra call under the deposit.
+        let mut extra = a.clone();
+        let mut subs = extra.root_invocation.sub_invocations.to_vec();
+        subs.push(subs[0].clone());
+        extra.root_invocation.sub_invocations = subs.try_into().unwrap();
+        assert_eq!(
+            run(&call, &extra),
+            Err(Reject::Forbidden("POOL_DEPOSIT_TRANSFER"))
+        );
+        // Another contract than a locked pool (a passkey account can't be sponsored for it).
+        let mut other = call.clone();
+        other.contract_address = c(0x51);
+        let mut oa = a.clone();
+        oa.root_invocation.function = SorobanAuthorizedFunction::ContractFn(other.clone());
+        assert_eq!(run(&other, &oa), Err(Reject::Forbidden("POOL_NOT_ALLOWED")));
+        // A withdrawal or in-pool transfer from the account (linkable).
+        let mut w = call.clone();
+        let mut args = w.args.to_vec();
+        args[1] = ext_data(-5);
+        w.args = args.try_into().unwrap();
+        let mut wa = a.clone();
+        wa.root_invocation.function = SorobanAuthorizedFunction::ContractFn(w.clone());
+        wa.root_invocation.sub_invocations = VecM::default();
+        assert_eq!(run(&w, &wa), Err(Reject::Forbidden("POOL_SENDER_LINKABLE")));
+        // The authorisation is for another call than the one submitted.
+        let mut changed = call.clone();
+        let mut args = changed.args.to_vec();
+        args[0] = ScVal::Void;
+        changed.args = args.try_into().unwrap();
+        assert_eq!(
+            run(&changed, &a),
+            Err(Reject::Forbidden("POOL_AUTH_MISMATCH"))
+        );
+        // The shared-kit account path is unchanged: its legacy pools still need its own WASM.
+        let legacy = Policy::testnet();
+        let call = transact_call(0x50, c(0x44), 13);
+        let e = pool_entry(&call, c(0x44), vec![sac_transfer(0x33, c(0x44), 0x50, 13)]);
+        assert_eq!(
+            classify(&HostFunction::InvokeContract(call), &[e], &legacy),
+            Err(Reject::Forbidden("POOL_NOT_ALLOWED"))
+        );
+    }
+
+    #[test]
+    fn the_passkey_relay_refuses_mainnet() {
+        assert!(Policy::for_network("Public Global Stellar Network ; September 2015").is_none());
+        assert!(Policy::for_network(crate::relayer::TESTNET_PASSPHRASE)
+            .is_some_and(|p| p.passkey.is_some()));
     }
 }

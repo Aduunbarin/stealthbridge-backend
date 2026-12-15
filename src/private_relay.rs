@@ -216,6 +216,60 @@ pub fn limits_ok(
     Ok(())
 }
 
+/// Counts one fee-sponsored account-relay submission (passkey or OpenZeppelin
+/// account) against the same hourly per-session and per-IP limits and the same
+/// daily budget as the hidden-sender relay, and records it. Rows hold day-keyed
+/// HMACs only. `Err` is the refusal code (HTTP 429) or `RELAY_UNAVAILABLE`.
+pub async fn admit_account_relay(
+    db: &sqlx::PgPool,
+    secret: &[u8],
+    account: &str,
+    client_ip: Option<&str>,
+    idempotency_key: &str,
+    tx_hash: &str,
+    fee: i64,
+) -> Result<(), &'static str> {
+    let day = now() / 86_400;
+    let session = day_hash(secret, day, account);
+    let ip = day_hash(secret, day, client_ip.unwrap_or("unknown"));
+    let counts = sqlx::query(
+        "SELECT
+           count(*) FILTER (WHERE session_hash = $1 AND created_at > now() - interval '1 hour') AS s,
+           count(*) FILTER (WHERE ip_hash = $2 AND created_at > now() - interval '1 hour') AS i,
+           coalesce(sum(fee) FILTER (WHERE created_at > now() - interval '1 day'), 0)::bigint AS b
+         FROM private_relay_jobs",
+    )
+    .bind(&session)
+    .bind(&ip)
+    .fetch_one(db)
+    .await
+    .map_err(|_| "RELAY_UNAVAILABLE")?;
+    limits_ok(
+        counts.get("s"),
+        if client_ip.is_some() {
+            counts.get("i")
+        } else {
+            0
+        },
+        counts.get("b"),
+        fee,
+        daily_budget(),
+    )?;
+    sqlx::query(
+        "INSERT INTO private_relay_jobs (session_hash, ip_hash, idempotency_key, channel, tx_hash, fee, status)
+         VALUES ($1, $2, $3, 'account-relay', $4, $5, 'signed')",
+    )
+    .bind(&session)
+    .bind(&ip)
+    .bind(idempotency_key)
+    .bind(tx_hash)
+    .bind(fee)
+    .execute(db)
+    .await
+    .map_err(|_| "RELAY_UNAVAILABLE")?;
+    Ok(())
+}
+
 /// Day-keyed HMAC: rate limits work within a day without storing addresses.
 fn day_hash(secret: &[u8], day: i64, value: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac key");
