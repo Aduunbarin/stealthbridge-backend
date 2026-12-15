@@ -1022,7 +1022,11 @@ pub async fn relay(
         relayer::SendOutcome::Ambiguous => "ambiguous",
         relayer::SendOutcome::Rejected => "rejected",
     };
-    tracing::info!(kind = plan.kind, outcome = outcome_kind, "oz relay submission");
+    tracing::info!(
+        kind = plan.kind,
+        outcome = outcome_kind,
+        "oz relay submission"
+    );
     match outcome {
         relayer::SendOutcome::Accepted => reply(
             json!({"success": true, "hash": hash, "status": "submitted", "kind": plan.kind}),

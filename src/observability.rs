@@ -25,9 +25,15 @@ mod tests {
         assert_eq!(database_error_kind(&error), "protocol");
         let error = sqlx::Error::Io(std::io::Error::other("private fixture: credentials"));
         assert_eq!(database_error_kind(&error), "connection");
-        assert_eq!(database_error_kind(&sqlx::Error::PoolTimedOut), "pool_timeout");
+        assert_eq!(
+            database_error_kind(&sqlx::Error::PoolTimedOut),
+            "pool_timeout"
+        );
         assert_eq!(database_error_kind(&sqlx::Error::PoolClosed), "pool_closed");
-        assert_eq!(database_error_kind(&sqlx::Error::RowNotFound), "row_not_found");
+        assert_eq!(
+            database_error_kind(&sqlx::Error::RowNotFound),
+            "row_not_found"
+        );
         assert_eq!(
             database_error_kind(&sqlx::Error::InvalidArgument("private fixture".to_owned())),
             "other"
