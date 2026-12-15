@@ -280,7 +280,10 @@ pub async fn get_organization_team(
         Ok(Err(TeamError::Forbidden)) => StatusCode::FORBIDDEN.into_response(),
         Ok(Err(TeamError::InvalidRecord)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(Err(TeamError::Database(error))) => {
-            tracing::warn!(error = %error, "Organization team lookup unavailable");
+            tracing::warn!(
+                error_kind = crate::observability::database_error_kind(&error),
+                "Organization team lookup unavailable"
+            );
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
