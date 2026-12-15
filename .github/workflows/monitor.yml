@@ -22,7 +22,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TITLE: "incident: production monitor failing"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Run checks
         id: checks
         env:
@@ -31,7 +31,7 @@ jobs:
           set +e
           python3 scripts/production_monitor.py --summary summary.json --failures failures.md
           echo "status=$?" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: monitor-summary
