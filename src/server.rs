@@ -1073,6 +1073,29 @@ struct ErrorEnvelope {
     details: Option<Value>,
 }
 
+/// Public, read-only status endpoints the app's /status page reads from the
+/// browser (another origin). Only these GETs get a wildcard CORS header: they
+/// carry no credentials and no per-user data.
+const PUBLIC_STATUS_PATHS: [&str; 4] = [
+    "/health",
+    "/ready",
+    "/v1/diagnostics/features",
+    crate::private_relay::STATUS_PATH,
+];
+
+async fn public_status_cors(request: Request<Body>, next: Next) -> Response {
+    let allow = request.method() == axum::http::Method::GET
+        && PUBLIC_STATUS_PATHS.contains(&request.uri().path());
+    let mut response = next.run(request).await;
+    if allow {
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    response
+}
+
 async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let response = next.run(request).await;
@@ -1320,6 +1343,7 @@ pub fn router(state: AppState) -> Router {
             limit_public_rpc_reads,
         ))
         .layer(from_fn(diagnostic_responses))
+        .layer(from_fn(public_status_cors))
         .with_state(state)
 }
 
@@ -1364,6 +1388,57 @@ mod tests {
             checked_horizon_account(&json!({"id":key,"account_id":key}), "not-an-account").is_err()
         );
     }
+    #[tokio::test]
+    async fn public_status_endpoints_are_readable_cross_origin_and_nothing_else_is() {
+        // Regression: the app's /status page (another origin) showed Unknown for
+        // the API, private payments and relay because these GETs had no CORS header.
+        use tower::ServiceExt;
+        let get = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header(header::ORIGIN, "https://stealthbridge.vercel.app")
+                .body(Body::empty())
+                .unwrap()
+        };
+        for uri in PUBLIC_STATUS_PATHS {
+            let response = router(AppState::without_db())
+                .oneshot(get(uri))
+                .await
+                .unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .map(|v| v.to_str().unwrap()),
+                Some("*"),
+                "{uri}"
+            );
+        }
+        for uri in ["/v1/account/profile", "/v1/network", "/internal/metrics"] {
+            let response = router(AppState::without_db())
+                .oneshot(get(uri))
+                .await
+                .unwrap();
+            assert!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "{uri}"
+            );
+        }
+        let post = Request::builder()
+            .method("POST")
+            .uri("/ready")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(AppState::without_db()).oneshot(post).await.unwrap();
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
+
     #[tokio::test]
     async fn feature_readiness_reports_evidence_not_flags() {
         use tower::ServiceExt;
