@@ -51,7 +51,10 @@ pub async fn network_passphrase(state: &AppState) -> Result<String, RelayError> 
     }
 }
 const BASE_FEE: u32 = 100_000;
-const MAX_TOTAL_FEE: u32 = 20_000_000; // 2 XLM hard ceiling per relayed tx
+/// Hard ceiling per relayed tx: the 3 XLM pool resource ceiling
+/// (oz_relay::MAX_POOL_RESOURCE_FEE) plus 15% headroom and the base fee.
+/// Regression: at 2 XLM a measured 2.15 XLM passkey deposit was refused.
+const MAX_TOTAL_FEE: u32 = 35_000_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RelayError {
@@ -359,6 +362,9 @@ mod tests {
         );
         let pricey = json!({"transactionData": data_b64, "minResourceFee": "50000000", "results":[{"auth":[]}]});
         assert_eq!(assemble(tx(), &pricey).err(), Some(RelayError::FeeTooHigh));
+        // The most expensive passkey deposit measured on Testnet (8bb9db97…).
+        let measured = json!({"transactionData": data_b64, "minResourceFee": "21511735", "results":[{"auth":[]}]});
+        assert!(assemble(tx(), &measured).is_ok());
     }
 
     #[test]

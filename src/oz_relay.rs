@@ -49,8 +49,24 @@ const DOMAIN: &str = "stealthbridge-oz-relay-v1";
 pub const PATH: &str = "/v1/account/smart-accounts/oz/relay";
 pub const MAX_AUTH_ENTRIES: usize = 8;
 const MAX_FIELD_BYTES: usize = 48 * 1024;
-/// Same ceiling as the reference relayer proxy.
-pub const MAX_RESOURCE_FEE: u64 = 1_000_000;
+/// Most the relay pays in resource fees for one sponsored call, in stroops
+/// (1 XLM = 10,000,000). Regression: this was 1,000,000 (0.1 XLM, though meant
+/// as 1 XLM), which refused every real passkey-account deployment (measured
+/// 0.40 XLM, tx 8434c6a2…) and most passkey deposits (0.06–2.15 XLM,
+/// txs 5827f358…, 72bc2dc8…, 8bb9db97…). The per-day budget still caps spend.
+pub const MAX_RESOURCE_FEE: u64 = 10_000_000;
+/// Pool `transact` calls (shielded deposits): first deposits create ledger
+/// entries and have cost up to 2.15 XLM on Testnet.
+pub const MAX_POOL_RESOURCE_FEE: u64 = 30_000_000;
+
+/// The resource-fee ceiling for a planned call.
+pub fn max_resource_fee(kind: &str) -> u64 {
+    if kind == "pool" {
+        MAX_POOL_RESOURCE_FEE
+    } else {
+        MAX_RESOURCE_FEE
+    }
+}
 
 /// OpenZeppelin stellar-accounts v0.8.0 `multisig-account-example`, 48,273 bytes.
 pub const ACCOUNT_WASM_V080: &str =
@@ -872,7 +888,7 @@ fn envelope_b64(tx: &Transaction) -> Option<String> {
 }
 
 /// Refuse failed, restore-needing or over-ceiling simulations before paying.
-pub fn simulation_ok(sim: &Value) -> Result<(), &'static str> {
+pub fn simulation_ok(sim: &Value, ceiling: u64) -> Result<(), &'static str> {
     if sim.get("error").is_some_and(|e| !e.is_null()) {
         return Err("SIMULATION_FAILED");
     }
@@ -884,7 +900,7 @@ pub fn simulation_ok(sim: &Value) -> Result<(), &'static str> {
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| sim["minResourceFee"].as_u64())
         .ok_or("SIMULATION_FAILED")?;
-    if fee > MAX_RESOURCE_FEE {
+    if fee > ceiling {
         return Err("RESOURCE_FEE_TOO_HIGH");
     }
     Ok(())
@@ -969,7 +985,13 @@ pub async fn relay(
             .rpc_with_params("simulateTransaction", Some(json!({"transaction": b64})))
             .await
             .map_err(|_| RelayError::Rpc)?;
-        simulation_ok(&sim).map_err(|_| RelayError::Simulation)?;
+        simulation_ok(&sim, max_resource_fee(plan.kind)).map_err(|e| {
+            if e == "RESOURCE_FEE_TOO_HIGH" {
+                RelayError::FeeTooHigh
+            } else {
+                RelayError::Simulation
+            }
+        })?;
         relayer::assemble_signed(tx, &sim)
     }
     .await;
@@ -1341,18 +1363,54 @@ mod tests {
 
     #[test]
     fn simulation_ceiling_restore_and_errors() {
-        assert!(simulation_ok(&json!({"minResourceFee":"5000"})).is_ok());
+        let c = MAX_RESOURCE_FEE;
+        assert!(simulation_ok(&json!({"minResourceFee":"5000"}), c).is_ok());
         assert_eq!(
-            simulation_ok(&json!({"minResourceFee":"1000001"})),
+            simulation_ok(&json!({"minResourceFee":"10000001"}), c),
             Err("RESOURCE_FEE_TOO_HIGH")
         );
         assert_eq!(
-            simulation_ok(&json!({"minResourceFee":"1","restorePreamble":{}})),
+            simulation_ok(&json!({"minResourceFee":"1","restorePreamble":{}}), c),
             Err("RESTORE_REQUIRED")
         );
         assert_eq!(
-            simulation_ok(&json!({"error":"HostError"})),
+            simulation_ok(&json!({"error":"HostError"}), c),
             Err("SIMULATION_FAILED")
+        );
+    }
+
+    #[test]
+    fn ceilings_cover_measured_testnet_costs() {
+        // Regression: a 0.1 XLM ceiling refused every passkey-account deploy.
+        // Measured on Testnet: deploy 8434c6a2… charged 3,985,755 stroops;
+        // passkey deposits 619,427 / 9,588,581 / 21,511,735 stroops.
+        assert_eq!(MAX_RESOURCE_FEE, 10_000_000, "1 XLM");
+        for (kind, cost) in [
+            ("deploy", 3_985_755u64),
+            ("pool", 619_427),
+            ("pool", 9_588_581),
+            ("pool", 21_511_735),
+        ] {
+            let sim = json!({"minResourceFee": cost.to_string()});
+            assert!(
+                simulation_ok(&sim, max_resource_fee(kind)).is_ok(),
+                "{kind} {cost}"
+            );
+        }
+        // Still bounded.
+        assert_eq!(
+            simulation_ok(
+                &json!({"minResourceFee":"30000001"}),
+                max_resource_fee("pool")
+            ),
+            Err("RESOURCE_FEE_TOO_HIGH")
+        );
+        assert_eq!(
+            simulation_ok(
+                &json!({"minResourceFee":"10000001"}),
+                max_resource_fee("deploy")
+            ),
+            Err("RESOURCE_FEE_TOO_HIGH")
         );
     }
 
