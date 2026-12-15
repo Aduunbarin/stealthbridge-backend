@@ -10,6 +10,7 @@ pub mod business_onboarding;
 pub mod client_errors;
 pub mod feature_readiness;
 pub mod org_auth;
+pub(crate) mod observability;
 pub mod organization_team;
 pub mod oz_relay;
 pub mod private_relay;

@@ -1017,7 +1017,12 @@ pub async fn relay(
     let envelope = relayer::sign(ready, &passphrase, &key);
     let outcome = relayer::send_envelope(&state, &envelope).await;
     lock.release().await;
-    tracing::info!(kind = plan.kind, tx = %hash, "oz relay submission");
+    let outcome_kind = match &outcome {
+        relayer::SendOutcome::Accepted => "accepted",
+        relayer::SendOutcome::Ambiguous => "ambiguous",
+        relayer::SendOutcome::Rejected => "rejected",
+    };
+    tracing::info!(kind = plan.kind, outcome = outcome_kind, "oz relay submission");
     match outcome {
         relayer::SendOutcome::Accepted => reply(
             json!({"success": true, "hash": hash, "status": "submitted", "kind": plan.kind}),

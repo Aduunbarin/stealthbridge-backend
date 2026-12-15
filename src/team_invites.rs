@@ -697,7 +697,7 @@ fn error_response(error: InviteError) -> Response {
         InviteError::Conflict => StatusCode::CONFLICT.into_response(),
         InviteError::Invalid => StatusCode::BAD_REQUEST.into_response(),
         InviteError::Database(err) => {
-            tracing::warn!(error=%err,"invitation storage unavailable");
+            tracing::warn!(error_kind = crate::observability::database_error_kind(&err), "invitation storage unavailable");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
