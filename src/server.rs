@@ -397,7 +397,7 @@ impl AppState {
                     ENDPOINT_UNCHECKED => match self.endpoint_network(i).await {
                         Ok(true) => rpc.state[i].store(ENDPOINT_VERIFIED, Ordering::Relaxed),
                         Ok(false) => {
-                            warn!("A configured Stellar RPC endpoint is on another network; it will not be used");
+                            warn!(event = "rpc.endpoint_wrong_network", "A configured Stellar RPC endpoint is on another network; it will not be used");
                             rpc.state[i].store(ENDPOINT_WRONG_NETWORK, Ordering::Relaxed);
                             continue;
                         }
@@ -506,7 +506,10 @@ fn verified_network_status(network: &Value, latest: &Value) -> Result<NetworkSta
         .and_then(Value::as_str)
         .ok_or(())?;
     if passphrase != TESTNET_PASSPHRASE {
-        warn!("Configured Stellar RPC did not identify as Testnet");
+        warn!(
+            event = "rpc.not_testnet",
+            "Configured Stellar RPC did not identify as Testnet"
+        );
         return Err(());
     }
     let protocol_version = latest
@@ -1136,7 +1139,7 @@ async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
         parts
             .headers
             .insert("x-error-code", HeaderValue::from_static(code));
-        warn!(trace_id=%trace_id,status=status.as_u16(),"Public API request failed");
+        warn!(event = "api.request_failed", trace_id = %trace_id, status = status.as_u16(), "Public API request failed");
         Response::from_parts(parts, Body::from(payload))
     } else {
         Response::from_parts(parts, body)
@@ -1388,6 +1391,83 @@ mod tests {
             checked_horizon_account(&json!({"id":key,"account_id":key}), "not-an-account").is_err()
         );
     }
+    #[tokio::test]
+    async fn logs_carry_events_and_no_user_data() {
+        // backend#81: requests carrying addresses, a tx hash, an XDR-like blob
+        // and amounts must not put any of them into the logs.
+        use std::sync::{Arc, Mutex};
+        use tower::ServiceExt;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "stealthbridge_backend=trace",
+            ))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let addr = "GAZTNUSURECWQUXH2GZHXFIXSM3IFFIKKZDVE4D3W2DJTWYAHKGYVGZQ";
+        let body = format!(
+            r#"{{"func":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3x","auth":["{addr}"],"amount":"12.5","tx":"8434c6a2096715ac05be3a8473db8f5b64006f997e1a3e6b92e6a8e094f2bfae"}}"#
+        );
+        for (method, uri, body) in [
+            ("POST", crate::oz_relay::PATH.to_owned(), body.clone()),
+            (
+                "POST",
+                crate::private_relay::LEASE_PATH.to_owned(),
+                body.clone(),
+            ),
+            ("GET", format!("/v1/wallet/recipient/{addr}"), String::new()),
+            (
+                "GET",
+                format!("/v1/transactions/{}", "ab".repeat(32)),
+                String::new(),
+            ),
+            (
+                "POST",
+                "/v1/client-errors".to_owned(),
+                format!(r#"{{"code":"X","message":"paid 12.5 to {addr}"}}"#),
+            ),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let _ = router(AppState::without_db()).oneshot(req).await.unwrap();
+        }
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("api.request_failed"),
+            "the failures were logged: {text}"
+        );
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            assert!(
+                line.contains("event="),
+                "structured event field missing: {line}"
+            );
+            let leaks = crate::observability::log_leaks(line);
+            assert!(
+                leaks.is_empty(),
+                "user data in a log line: {leaks:?} in {line}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn public_status_endpoints_are_readable_cross_origin_and_nothing_else_is() {
         // Regression: the app's /status page (another origin) showed Unknown for

@@ -1045,6 +1045,7 @@ pub async fn relay(
         relayer::SendOutcome::Rejected => "rejected",
     };
     tracing::info!(
+        event = "oz_relay.submission",
         kind = plan.kind,
         outcome = outcome_kind,
         "oz relay submission"
