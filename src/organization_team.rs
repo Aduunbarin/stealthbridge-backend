@@ -281,6 +281,7 @@ pub async fn get_organization_team(
         Ok(Err(TeamError::InvalidRecord)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(Err(TeamError::Database(error))) => {
             tracing::warn!(
+                event = "team.db_unavailable",
                 error_kind = crate::observability::database_error_kind(&error),
                 "Organization team lookup unavailable"
             );

@@ -332,6 +332,7 @@ pub async fn create_business_application(
         Ok(Err(CreateError::Replay)) => StatusCode::CONFLICT.into_response(),
         Ok(Err(CreateError::Database(error))) => {
             tracing::warn!(
+                event = "business.db_unavailable",
                 error_kind = crate::observability::database_error_kind(&error),
                 "business application database unavailable"
             );
@@ -759,6 +760,7 @@ pub async fn amend_business_application(
         Ok(Err(ChangeError::Conflict)) => StatusCode::CONFLICT.into_response(),
         Ok(Err(ChangeError::Database(error))) => {
             tracing::warn!(
+                event = "business.db_unavailable",
                 error_kind = crate::observability::database_error_kind(&error),
                 "pending business amendment unavailable"
             );
@@ -837,6 +839,7 @@ pub async fn withdraw_business_application(
         Ok(Err(ChangeError::Conflict)) => StatusCode::CONFLICT.into_response(),
         Ok(Err(ChangeError::Database(error))) => {
             tracing::warn!(
+                event = "business.db_unavailable",
                 error_kind = crate::observability::database_error_kind(&error),
                 "pending business withdrawal unavailable"
             );
