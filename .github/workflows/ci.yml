@@ -11,6 +11,29 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  supply-chain:
+    # #77: RustSec advisories, licences and sources (deny.toml), and a
+    # CycloneDX SBOM of what each push to main deploys. No bot opens PRs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny and cargo-cyclonedx (locked)
+        run: cargo install --locked cargo-deny@0.22.3 cargo-cyclonedx@0.5.10
+      - name: cargo deny
+        run: cargo deny check
+      - name: CycloneDX SBOM
+        run: |
+          cargo cyclonedx --format json
+          mkdir -p "$RUNNER_TEMP/sbom" && find . -maxdepth 1 -name '*.cdx.json' -exec cp {} "$RUNNER_TEMP/sbom/" \;
+          ls "$RUNNER_TEMP/sbom"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-backend
+          path: ${{ runner.temp }}/sbom
+          if-no-files-found: error
   rust:
     runs-on: ubuntu-latest
     services:
