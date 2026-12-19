@@ -7,3 +7,6 @@ target/
 
 __pycache__/
 node_modules/
+
+# CycloneDX SBOMs (generated in CI)
+*.cdx.json
