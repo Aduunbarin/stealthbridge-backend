@@ -171,6 +171,10 @@ pub async fn apply(
             label,
             expires_at_unix,
         } => {
+            // A session ends after a day at most; nothing needs it a day later.
+            sqlx::query("DELETE FROM account_sessions WHERE expires_at < now() - INTERVAL '1 day'")
+                .execute(db)
+                .await?;
             let inserted = sqlx::query(
                 "INSERT INTO account_sessions(id,account,label,expires_at)
                  VALUES($1,$2,$3,to_timestamp($4)) ON CONFLICT(id) DO NOTHING",

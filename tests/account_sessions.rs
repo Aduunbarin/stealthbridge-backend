@@ -137,3 +137,37 @@ async fn sign_out_everywhere_over_http() {
         .unwrap();
     assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn ended_sessions_are_removed_a_day_after_they_expire() {
+    let base = start().await;
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").expect("CI PostgreSQL"))
+        .await
+        .unwrap();
+    let who = account();
+    for (id, ended_hours_ago) in [(Uuid::new_v4(), 25), (Uuid::new_v4(), 23)] {
+        sqlx::query("INSERT INTO account_sessions(id,account,label,created_at,expires_at) VALUES($1,$2,'Chrome on Linux',now() - make_interval(hours => $3 + 12),now() - make_interval(hours => $3))")
+            .bind(id)
+            .bind(&who)
+            .bind(ended_hours_ago)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let (status, _) = post(
+        &base,
+        &who,
+        json!({"action":"register","session_id":Uuid::new_v4(),"label":"Firefox on Linux","expires_at_unix":now() + 3600}),
+    )
+    .await;
+    assert!(status.is_success());
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM account_sessions WHERE account=$1")
+        .bind(&who)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        left, 2,
+        "the new session and the one that ended 23 hours ago"
+    );
+}
