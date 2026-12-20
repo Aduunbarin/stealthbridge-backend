@@ -197,7 +197,12 @@ export const json = (status, body, extra = {}) =>
 export async function serveHttp(request, rpc) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: BASE });
   if (request.method !== "POST") return json(405, { code: "METHOD_NOT_ALLOWED" }, { allow: "POST, OPTIONS" });
-  const raw = await readBody(request);
+  let raw;
+  try {
+    raw = await readBody(request);
+  } catch {
+    return json(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Incomplete request" } });
+  }
   if (raw === null) return json(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large" } });
   let body;
   try { body = JSON.parse(raw); } catch { return json(200, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
