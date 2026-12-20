@@ -18,10 +18,10 @@
 //! leased channel, with `ext_amount <= 0` (never a deposit), source-account
 //! authorization for exactly that call and nothing nested, a capped fee, no
 //! memo, on Testnet. It holds no admin rights and never signs for a user's
-//! account. Rows keep a day-keyed hash of the account and IP, never the
-//! address, and are deleted after two days.
+//! account. Callers are anonymous: rows name a lease or a spent relay token by
+//! its hash, never an account or IP, and are deleted after two days.
 
-use crate::{account_auth::authorize_account_request, relayer, server::AppState};
+use crate::{relayer, server::AppState};
 use axum::{
     body::Bytes,
     extract::State,
@@ -50,7 +50,6 @@ pub const SIGN_PATH: &str = "/v1/relay/private/sign";
 pub const RELEASE_PATH: &str = "/v1/relay/private/release";
 pub const STATUS_PATH: &str = "/v1/relay/private/status";
 pub const TOP_UP_PATH: &str = "/v1/relay/private/top-up";
-const DOMAIN: &str = "stealthbridge-private-relay-v1";
 
 /// Plain shielded pools in the privacy lock (stealthbridge-contracts
 /// integrations/privacy-dependency-lock.v2.json): upstream's XLM and EURC
@@ -63,10 +62,8 @@ pub const PRIVATE_POOLS: [&str; 3] = [
 /// Most a relayed transaction may pay (2 XLM).
 pub const MAX_FEE: u32 = 20_000_000;
 pub const LEASE_SECS: i64 = 300;
-pub const MAX_PER_SESSION_HOUR: i64 = 30;
 /// Transactions one relay token may have signed: the payment and its rebuilds.
 pub const MAX_PER_LEASE: i64 = 4;
-pub const MAX_PER_IP_HOUR: i64 = 60;
 /// Default daily budget across all users, in stroops (1,000 XLM).
 pub const DEFAULT_DAILY_BUDGET: i64 = 10_000_000_000;
 const DEFAULT_CHANNELS: u32 = 4;
@@ -198,50 +195,20 @@ pub fn check_pool_tx(
     Ok(())
 }
 
-/// Hourly and daily limits. `budget_used` and `fee` are in stroops.
+/// The limit per lease and the daily budget. `budget_used` and `fee` are in stroops.
 pub fn limits_ok(
-    session_last_hour: i64,
-    ip_last_hour: i64,
+    signed_for_lease: i64,
     budget_used_today: i64,
     fee: i64,
     budget: i64,
 ) -> Result<(), &'static str> {
-    if session_last_hour >= MAX_PER_SESSION_HOUR {
+    if signed_for_lease >= MAX_PER_LEASE {
         return Err("RATE_LIMITED_SESSION");
-    }
-    if ip_last_hour >= MAX_PER_IP_HOUR {
-        return Err("RATE_LIMITED_IP");
     }
     if budget_used_today.saturating_add(fee) > budget {
         return Err("DAILY_BUDGET_EXHAUSTED");
     }
     Ok(())
-}
-
-/// Stored in `account_smart_account_payment_receipts.account_address`, which is
-/// NOT NULL: the all-zero Stellar account, never the caller's.
-const NO_ACCOUNT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-
-/// Claims the nonce of one signed BFF request: `false` if it was used before.
-/// The row says nothing about who asked. A signed request is valid for 30
-/// seconds (`account_auth`), so claims are removed after an hour.
-pub async fn claim_account_relay_nonce(
-    db: &sqlx::PgPool,
-    nonce: uuid::Uuid,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query(
-        "DELETE FROM account_smart_account_payment_receipts WHERE recorded_at < now() - interval '1 hour'",
-    )
-    .execute(db)
-    .await?;
-    let claimed = sqlx::query(
-        "INSERT INTO account_smart_account_payment_receipts(nonce,account_address) VALUES($1,$2) ON CONFLICT DO NOTHING",
-    )
-    .bind(nonce)
-    .bind(NO_ACCOUNT)
-    .execute(db)
-    .await?;
-    Ok(claimed.rows_affected() == 1)
 }
 
 /// Retention: relay rows are only for limits and retries.
@@ -250,54 +217,40 @@ async fn purge_jobs(db: &sqlx::PgPool) {
         sqlx::query("DELETE FROM private_relay_jobs WHERE created_at < now() - interval '2 days'")
             .execute(db)
             .await;
+    // Written by an earlier version; nothing adds to it any more.
+    let _ = sqlx::query(
+        "DELETE FROM account_smart_account_payment_receipts WHERE recorded_at < now() - interval '1 hour'",
+    )
+    .execute(db)
+    .await;
 }
 
-/// Counts one fee-sponsored account-relay submission (passkey or OpenZeppelin
-/// account) against the same hourly per-session and per-IP limits and the same
-/// daily budget as the hidden-sender relay, and records it. Rows hold day-keyed
-/// HMACs only, of the request's key too, so no other row can be matched to them. `Err` is the refusal code (HTTP 429) or `RELAY_UNAVAILABLE`.
+/// Counts one fee-sponsored account-relay submission (deployment or deposit)
+/// against the same daily budget as the hidden-sender relay, and records it.
+/// Relay tokens already limit how often a person can ask. The row names the
+/// spent token only as a day-keyed HMAC. `Err` is the refusal code (HTTP 429)
+/// or `RELAY_UNAVAILABLE`.
 pub async fn admit_account_relay(
     db: &sqlx::PgPool,
     secret: &[u8],
-    account: &str,
-    client_ip: Option<&str>,
-    idempotency_key: &str,
+    token_hash: &str,
     tx_hash: &str,
     fee: i64,
 ) -> Result<(), &'static str> {
-    let day = now() / 86_400;
-    let session = day_hash(secret, day, account);
-    let ip = day_hash(secret, day, client_ip.unwrap_or("unknown"));
-    let counts = sqlx::query(
-        "SELECT
-           count(*) FILTER (WHERE session_hash = $1 AND created_at > now() - interval '1 hour') AS s,
-           count(*) FILTER (WHERE ip_hash = $2 AND created_at > now() - interval '1 hour') AS i,
-           coalesce(sum(fee) FILTER (WHERE created_at > now() - interval '1 day'), 0)::bigint AS b
+    let spent: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(fee) FILTER (WHERE created_at > now() - interval '1 day'), 0)::bigint
          FROM private_relay_jobs",
     )
-    .bind(&session)
-    .bind(&ip)
     .fetch_one(db)
     .await
     .map_err(|_| "RELAY_UNAVAILABLE")?;
-    limits_ok(
-        counts.get("s"),
-        if client_ip.is_some() {
-            counts.get("i")
-        } else {
-            0
-        },
-        counts.get("b"),
-        fee,
-        daily_budget(),
-    )?;
+    limits_ok(0, spent, fee, daily_budget())?;
+    let name = day_hash(secret, now() / 86_400, token_hash);
     sqlx::query(
         "INSERT INTO private_relay_jobs (session_hash, ip_hash, idempotency_key, channel, tx_hash, fee, status)
-         VALUES ($1, $2, $3, 'account-relay', $4, $5, 'signed')",
+         VALUES ($1, '', $1, 'account-relay', $2, $3, 'signed')",
     )
-    .bind(&session)
-    .bind(&ip)
-    .bind(day_hash(secret, day, idempotency_key))
+    .bind(&name)
     .bind(tx_hash)
     .bind(fee)
     .execute(db)
@@ -307,7 +260,7 @@ pub async fn admit_account_relay(
     Ok(())
 }
 
-/// Day-keyed HMAC: rate limits work within a day without storing addresses.
+/// Day-keyed HMAC: rows can't be matched across days or to the spent-token list.
 fn day_hash(secret: &[u8], day: i64, value: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac key");
     mac.update(b"private-relay");
@@ -332,20 +285,9 @@ fn fail(code: &str, status: StatusCode) -> Response {
 struct Ctx {
     db: sqlx::PgPool,
     relayer: SigningKey,
-    session: String,
-    ip: String,
-    /// Whether the BFF named the client IP; without it only the session limit applies.
-    ip_known: bool,
-    max_signatures: i64,
+    /// The name of the lease in `sign` and `release`; empty in `lease`.
+    lease: String,
     passphrase: String,
-}
-
-enum Caller {
-    /// Signed in, through the BFF. Goes away once the app uses tokens.
-    Session(String),
-    /// No session: `lease` needs a relay token, and the secret lease token it
-    /// returns is all that `sign` and `release` go by. Holds that lease's name.
-    Anonymous(String),
 }
 
 /// Names a lease in stored rows without its secret.
@@ -355,14 +297,16 @@ fn lease_name(lease_token: &str) -> String {
     )))
 }
 
-fn anonymous_caller(headers: &HeaderMap, body: &[u8], path: &str) -> Option<Caller> {
+/// `lease` needs a relay token; the secret lease token it returns is all that
+/// `sign` and `release` go by. No route takes a signed-in session.
+fn lease_of(headers: &HeaderMap, body: &[u8], path: &str) -> Option<String> {
     if path == LEASE_PATH {
         crate::relay_tokens::token_of(headers)?;
-        return Some(Caller::Anonymous(String::new()));
+        return Some(String::new());
     }
     let body: serde_json::Value = serde_json::from_slice(body).ok()?;
     let token = body.get("leaseToken")?.as_str()?;
-    Some(Caller::Anonymous(lease_name(token)))
+    Some(lease_name(token))
 }
 
 async fn context(
@@ -371,13 +315,8 @@ async fn context(
     body: &[u8],
     path: &str,
 ) -> Result<Ctx, Box<Response>> {
-    let stamp = now();
-    let caller = match authorize_account_request(headers, state, "POST", body, stamp, DOMAIN, path)
-    {
-        Some((account, Some(_nonce))) => Caller::Session(account),
-        _ => anonymous_caller(headers, body, path)
-            .ok_or_else(|| Box::new(StatusCode::UNAUTHORIZED.into_response()))?,
-    };
+    let lease = lease_of(headers, body, path)
+        .ok_or_else(|| Box::new(StatusCode::UNAUTHORIZED.into_response()))?;
     let relayer = std::env::var("STEALTHBRIDGE_RELAYER_SECRET")
         .ok()
         .and_then(|s| relayer::relayer_key(&s))
@@ -403,35 +342,9 @@ async fn context(
             )))
         }
     };
-    let secret = state.account_bridge_secret.clone().unwrap_or_default();
-    let day = stamp / 86_400;
-    let ip = headers
-        .get("x-stealthbridge-client-ip")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty() && v.len() <= 64);
-    let ip_known = ip.is_some();
-    let ip = ip.unwrap_or("unknown");
-    if let Caller::Anonymous(lease) = caller {
-        return Ok(Ctx {
-            db,
-            session: lease,
-            // Never kept for a caller without a session.
-            ip: String::new(),
-            ip_known: false,
-            max_signatures: MAX_PER_LEASE,
-            relayer,
-            passphrase,
-        });
-    }
-    let Caller::Session(account) = caller else {
-        unreachable!("returned above")
-    };
     Ok(Ctx {
         db,
-        max_signatures: MAX_PER_SESSION_HOUR,
-        session: day_hash(&secret, day, &account),
-        ip: day_hash(&secret, day, ip),
-        ip_known,
+        lease,
         relayer,
         passphrase,
     })
@@ -453,21 +366,14 @@ pub async fn lease(
         uuid::Uuid::new_v4().simple()
     );
     // The token is spent only if a channel is leased (one transaction).
-    let anonymous = ctx.session.is_empty();
-    let session = if anonymous {
-        lease_name(&token)
-    } else {
-        ctx.session.clone()
-    };
+    let name = lease_name(&token);
     let unavailable = || fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
     let Ok(mut tx) = ctx.db.begin().await else {
         return unavailable();
     };
-    if anonymous {
-        let relay_token = crate::relay_tokens::token_of(&headers).unwrap_or_default();
-        if let Err((code, status)) = crate::relay_tokens::spend(&mut tx, relay_token, now()).await {
-            return fail(code, status);
-        }
+    let relay_token = crate::relay_tokens::token_of(&headers).unwrap_or_default();
+    if let Err((code, status)) = crate::relay_tokens::spend(&mut tx, relay_token, now()).await {
+        return fail(code, status);
     }
     for i in 0..channel_count() {
         let key = channel_key(&ctx.relayer, i);
@@ -482,7 +388,7 @@ pub async fn lease(
         )
         .bind(&address)
         .bind(&token)
-        .bind(&session)
+        .bind(&name)
         .bind(LEASE_SECS as f64)
         .fetch_optional(&mut *tx)
         .await;
@@ -849,7 +755,7 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     )
     .bind(&req.channel)
     .bind(&req.lease_token)
-    .bind(&ctx.session)
+    .bind(&ctx.lease)
     .fetch_optional(&ctx.db)
     .await;
     match lease {
@@ -877,7 +783,7 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     let existing = sqlx::query(
         "SELECT tx_hash FROM private_relay_jobs WHERE session_hash = $1 AND idempotency_key = $2",
     )
-    .bind(&ctx.session)
+    .bind(&ctx.lease)
     .bind(&req.idempotency_key)
     .fetch_optional(&ctx.db)
     .await;
@@ -890,34 +796,24 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
         Ok(None) => {
             let counts = sqlx::query(
                 "SELECT
-                   count(*) FILTER (WHERE session_hash = $1 AND created_at > now() - interval '1 hour') AS s,
-                   count(*) FILTER (WHERE ip_hash = $2 AND created_at > now() - interval '1 hour') AS i,
+                   count(*) FILTER (WHERE session_hash = $1) AS s,
                    coalesce(sum(fee) FILTER (WHERE created_at > now() - interval '1 day'), 0)::bigint AS b
                  FROM private_relay_jobs",
             )
-            .bind(&ctx.session)
-            .bind(&ctx.ip)
+            .bind(&ctx.lease)
             .fetch_one(&ctx.db)
             .await;
             let Ok(c) = counts else {
                 return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
             };
-            if let Err(code) = limits_ok(
-                // `limits_ok` refuses at MAX_PER_SESSION_HOUR.
-                c.get::<i64, _>("s") + MAX_PER_SESSION_HOUR - ctx.max_signatures,
-                if ctx.ip_known { c.get("i") } else { 0 },
-                c.get("b"),
-                fee,
-                daily_budget(),
-            ) {
+            if let Err(code) = limits_ok(c.get("s"), c.get("b"), fee, daily_budget()) {
                 return fail(code, StatusCode::TOO_MANY_REQUESTS);
             }
             let inserted = sqlx::query(
                 "INSERT INTO private_relay_jobs (session_hash, ip_hash, idempotency_key, channel, tx_hash, fee, status)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'signed') ON CONFLICT (session_hash, idempotency_key) DO NOTHING",
+                 VALUES ($1, '', $2, $3, $4, $5, 'signed') ON CONFLICT (session_hash, idempotency_key) DO NOTHING",
             )
-            .bind(&ctx.session)
-            .bind(&ctx.ip)
+            .bind(&ctx.lease)
             .bind(&req.idempotency_key)
             .bind(&req.channel)
             .bind(&hash)
@@ -968,7 +864,7 @@ pub async fn release(
     )
     .bind(&req.channel)
     .bind(&req.lease_token)
-    .bind(&ctx.session)
+    .bind(&ctx.lease)
     .execute(&ctx.db)
     .await;
     StatusCode::NO_CONTENT.into_response()
@@ -1180,20 +1076,13 @@ mod tests {
     }
 
     #[test]
-    fn limits_per_session_ip_and_daily_budget() {
-        assert_eq!(limits_ok(0, 0, 0, 100, 1_000), Ok(()));
+    fn limits_per_lease_and_daily_budget() {
+        assert_eq!(limits_ok(0, 0, 100, 1_000), Ok(()));
         assert_eq!(
-            limits_ok(MAX_PER_SESSION_HOUR, 0, 0, 1, 1_000),
+            limits_ok(MAX_PER_LEASE, 0, 1, 1_000),
             Err("RATE_LIMITED_SESSION")
         );
-        assert_eq!(
-            limits_ok(0, MAX_PER_IP_HOUR, 0, 1, 1_000),
-            Err("RATE_LIMITED_IP")
-        );
-        assert_eq!(
-            limits_ok(0, 0, 950, 100, 1_000),
-            Err("DAILY_BUDGET_EXHAUSTED")
-        );
+        assert_eq!(limits_ok(0, 950, 100, 1_000), Err("DAILY_BUDGET_EXHAUSTED"));
     }
 
     #[test]
