@@ -1,6 +1,6 @@
 //! Organization-scoped business webhooks and API credentials stored in
 //! PostgreSQL, for fintechs integrating StealthBridge (Phase 3). API
-//! credentials are issued and revoked here; no route accepts them yet.
+//! credentials are issued and revoked here and accepted by `platform_payments`.
 //! Webhook signing and delivery live in `webhook_delivery`.
 //! Uses canonical HMAC BFF attestation (`authorize_account_request`),
 //! single-use nonce replay receipts, and tenant RBAC against `organization_members`.
@@ -27,7 +27,7 @@ const WH_PATH: &str = "/v1/business/webhooks";
 const KEY_DOMAIN: &str = "stealthbridge-business-api-credentials-v1";
 const KEY_PATH: &str = "/v1/business/api-credentials";
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -88,7 +88,7 @@ pub fn valid_https_webhook_url(raw: &str) -> bool {
     }
 }
 
-async fn resolve_org_role(
+pub(crate) async fn resolve_org_role(
     db: &PgPool,
     account: &str,
     organization_id: Uuid,
@@ -117,7 +117,7 @@ async fn resolve_org_role(
     Ok(Some((role, status)))
 }
 
-async fn claim_nonce(
+pub(crate) async fn claim_nonce(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table: &str,
     nonce: Uuid,
@@ -246,7 +246,9 @@ pub async fn upsert_webhook(
     let Ok(payload) = serde_json::from_slice::<CreateWebhook>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    // The column holds 256 characters: subscribe to `*` rather than to nearly all.
     if !valid_https_webhook_url(&payload.endpoint_url)
+        || payload.subscribed_events.len() > 256
         || !crate::webhook_delivery::valid_event_list(&payload.subscribed_events)
     {
         return StatusCode::BAD_REQUEST.into_response();

@@ -133,7 +133,10 @@ async fn list_pending(
     account: &str,
 ) -> Result<(Vec<PendingBusiness>, bool), sqlx::Error> {
     let rows = sqlx::query(
-        r#"SELECT o.id,o.display_name,o.status FROM organizations o
+        r#"SELECT o.id,o.display_name,
+    CASE WHEN o.status='pending' AND EXISTS(SELECT 1 FROM organization_reviews r
+      WHERE r.organization_id=o.id AND r.decision='rejected') THEN 'rejected' ELSE o.status END AS status
+   FROM organizations o
    JOIN organization_members m ON m.organization_id=o.id
    WHERE m.subject=$1 AND m.role='owner' AND m.revoked_at IS NULL
      AND o.status IN ('pending','active')

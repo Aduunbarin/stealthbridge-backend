@@ -8,13 +8,17 @@ The canonical model, what a private payment hides and what stays public, is in t
 - Organisations, memberships, roles, invitations.
 - Saved recipients: a label and a Stellar address.
 - Business webhook endpoints and hashed API credentials.
-- Webhook events not delivered yet: the body (a team or API-credential change, never a payment) encrypted with a key that is not in the database. Deleted on delivery, or 30 days after the event once retries end.
+- **Payout requests of a business: recipient, amount, reference, who asked and who approved, and the transaction hash.** This is the one place where we can read who a private payment goes to and how much it is. A colleague has to see it to approve it. The ledger and everyone outside the organisation still can't.
+- Payment records of fintechs: an id, the asset, their reference, the status and the public transaction hash. No recipient and no amount.
+- Cash-in and cash-out at an anchor: the account, the anchor's domain, its transaction id and a coarse status reported by the app. No amount, identity, bank detail or anchor login token. The anchor itself knows its customer.
+- Operator reviews of organisations: reviewer, decision, reason.
+- Webhook events not delivered yet: the body (a team, API-credential or status change; never a recipient or amount) encrypted with a key that is not in the database. Deleted on delivery, or 30 days after the event once retries end.
 - Single-use nonces that stop replayed requests.
 - Signed-in sessions: see the passkey table below.
 
 ## Never received or stored
 
-Spending or viewing keys, notes, witnesses, proofs, decrypted amounts or recipients of private payments.
+Spending or viewing keys, notes, witnesses and proofs. Recipients or amounts of private payments, except in a business payout request (above).
 
 ## Seen in passing
 

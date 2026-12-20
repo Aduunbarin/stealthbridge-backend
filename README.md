@@ -121,6 +121,9 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `/v1/business/webhooks/deliveries` | GET | Latest delivery attempts for one endpoint |
 | `/v1/business/webhooks/failed` | GET, POST | Events not delivered yet, waiting for a retry or dead-lettered (owners and admins); send one again now |
 | `/v1/business/api-credentials` | GET, POST, DELETE | Issue and revoke API credentials; only a SHA-256 hash is stored |
+| `/v1/business/payouts` | GET, POST | Payout requests: create (up to 50 at once), approve, reject, cancel, and name the transaction the approver sent |
+| `/v1/account/anchor-transfers` | GET, PUT | Cash-in and cash-out ids and statuses, as the customer's app reports them |
+| `/internal/organizations/reviews` | GET, POST | Operators activate, reject or suspend organisations (reviewer token) |
 | `/v1/relay/tokens/issue` | POST | Blind-sign a batch of relay tokens for the signed-in account; `GET /v1/relay/tokens/key` is the public key |
 | `/v1/account/smart-accounts/oz/relay` | POST | Fee relay for OpenZeppelin passkey accounts |
 
@@ -171,7 +174,24 @@ The required set is the migrations compiled into the binary (`sqlx::migrate!`), 
 | `unavailable` | Not reachable or didn't answer within 2 s |
 | `not-configured` | No `DATABASE_URL` |
 
+### Payment API for fintechs
+
+Non-custodial: your own client proves and sends the private payment with the SDK. StealthBridge never receives keys, proofs, recipients or amounts. With an organisation API key (`Authorization: Bearer sb_test_…`, kept on your server):
+
+```bash
+curl -X POST $API/v1/payments -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"id":"<your uuid>","asset":"EURC","reference":"order-1001"}'          # the same id again is safe
+# your client sends the payment with the SDK and gives you its transaction hash
+curl -X POST $API/v1/payments/<id>/transaction -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"tx_hash":"<hash>"}'
+curl $API/v1/payments/<id> -H "Authorization: Bearer $KEY"
+```
+
+`sent` means the ledger shows that transaction succeeding on the asset's pool, after the record was created. The ledger hides recipient and amount, so `sent` can't confirm either; only the payer and the recipient know them. One transaction can belong to one record. Described in `api/openapi.yaml`.
+
 ### Webhook retries
+
+Payment events are `payout.status_changed`, `payment.status_changed` and `anchor_transfer.status_changed`. They carry ids, a status and at most a public transaction hash, never a recipient or an amount.
 
 A failed delivery (timeout, connection error, non-2xx answer) is retried up to 8 attempts in all: after 15 minutes, then doubling to 8 hours, each delay spread by 20% either way, about a day in total. Then the event is dead-lettered with its last error and kept for 30 days. Errors only the owner can fix (invalid or private address, endpoint switched off, changed signing secret) are dead-lettered at once. A scheduled job, `/v1/jobs/webhook-retries`, runs every 15 minutes, so a retry can be that much later than planned.
 
@@ -216,6 +236,8 @@ Point the [frontend](https://github.com/stealthbridge-labs/stealthbridge-fronten
 | `DATABASE_URL` | for account features | PostgreSQL, TLS for remote hosts |
 | `STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET` | for account routes | HMAC secret shared with the BFF (≥ 32 bytes) |
 | `STEALTHBRIDGE_RELAYER_SECRET` | no | Fee-payer key for the relay; never returned or logged |
+| `STEALTHBRIDGE_OPERATORS` | outside Testnet | Who may review organisations: `G…=<sha256 of that person's token>`, comma separated. Nobody when unset |
+| `STEALTHBRIDGE_ANCHOR_DOMAINS` | no | Anchors the app may report transfers for; default `testanchor.stellar.org` |
 | `CRON_SECRET` | for scheduled jobs | Bearer secret (≥ 32 bytes) for `/v1/history/archive`, `/v1/jobs/webhook-retries` and `POST /v1/relay/private/top-up` (Testnet only: tops up every relay channel under 100 XLM from Friendbot, answers counts only; refuses any other `STEALTHBRIDGE_NETWORK`) |
 | `STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED` | no | Saved recipients (public addresses; stays off until recipients are shielded addresses) |
 | `STEALTHBRIDGE_METRICS_TOKEN` | no | Bearer token for `/internal/metrics` |
@@ -230,6 +252,8 @@ src/
   server.rs              router, readiness, diagnostics, RPC client and rate limiting, recipient and transaction reads
   account_auth.rs        BFF request signature verification
   account_profile.rs, account_directory.rs, account_beneficiaries.rs
+  business_payouts.rs, platform_payments.rs, pool_evidence.rs (what the ledger says about a payment)
+  anchor_transfers.rs, organization_review.rs
   business_onboarding.rs, organization_team.rs, team_invites.rs, account_operations.rs (webhooks, API credentials)
   webhook_delivery.rs    webhook signing secrets, signatures, address policy and delivery
   authz.rs, org_auth.rs  roles, permissions, membership checks, organisation login challenges

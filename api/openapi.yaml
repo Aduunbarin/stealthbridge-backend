@@ -130,6 +130,89 @@ paths:
         "404": {$ref: "#/components/responses/ApiError"}
         "429": {$ref: "#/components/responses/ApiError"}
         "502": {$ref: "#/components/responses/ApiError"}
+  /v1/payments:
+    get:
+      operationId: listPayments
+      summary: The organisation's 100 latest payment records
+      security: [{apiKey: []}]
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: {items: {type: array, items: {$ref: "#/components/schemas/Payment"}}}
+        "401": {$ref: "#/components/responses/ApiError"}
+        "503": {$ref: "#/components/responses/ApiError"}
+    post:
+      operationId: createPayment
+      summary: Create a payment record; the same id and content can be sent again safely
+      description: >-
+        Moves no money. Your own client proves and submits the private payment
+        with the SDK; then post its transaction hash. Never send a recipient,
+        an amount or personal data.
+      security: [{apiKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, asset]
+              properties:
+                id: {type: string, format: uuid}
+                asset: {type: string, enum: [XLM, EURC, USDC]}
+                reference: {type: string, maxLength: 64}
+      responses:
+        "200":
+          description: It existed already
+          content: {application/json: {schema: {$ref: "#/components/schemas/Payment"}}}
+        "201":
+          description: Created
+          content: {application/json: {schema: {$ref: "#/components/schemas/Payment"}}}
+        "400": {$ref: "#/components/responses/ApiError"}
+        "401": {$ref: "#/components/responses/ApiError"}
+        "409": {$ref: "#/components/responses/ApiError"}
+        "429": {$ref: "#/components/responses/ApiError"}
+  /v1/payments/{id}:
+    get:
+      operationId: getPayment
+      summary: One payment record, checked against the ledger
+      security: [{apiKey: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: The record
+          content: {application/json: {schema: {$ref: "#/components/schemas/Payment"}}}
+        "401": {$ref: "#/components/responses/ApiError"}
+        "404": {$ref: "#/components/responses/ApiError"}
+  /v1/payments/{id}/transaction:
+    post:
+      operationId: submitPaymentTransaction
+      summary: Name the transaction to look for; the status comes from the ledger
+      security: [{apiKey: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tx_hash]
+              properties: {tx_hash: {type: string, pattern: "^[0-9a-fA-F]{64}$"}}
+      responses:
+        "200":
+          description: The record
+          content: {application/json: {schema: {$ref: "#/components/schemas/Payment"}}}
+        "400": {$ref: "#/components/responses/ApiError"}
+        "401": {$ref: "#/components/responses/ApiError"}
+        "409": {$ref: "#/components/responses/ApiError"}
   /v1/history:
     post:
       operationId: historyRpc
@@ -187,6 +270,10 @@ paths:
         "503": {$ref: "#/components/responses/ApiError"}
 components:
   securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: An organisation API key (sb_test_…). Keep it on your server.
     OrganizationReadBearer:
       type: http
       scheme: bearer
@@ -209,6 +296,24 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorEnvelope"}
   schemas:
+    Payment:
+      type: object
+      required: [id, asset, reference, status, created_at_unix, expires_at_unix, tx_hash, ledger, failure]
+      properties:
+        id: {type: string, format: uuid}
+        asset: {type: string, enum: [XLM, EURC, USDC]}
+        reference: {type: string}
+        status:
+          type: string
+          enum: [created, submitted, sent, failed, expired]
+          description: >-
+            sent means the named transaction succeeded on the asset's pool. The
+            ledger shows neither recipient nor amount, so neither is confirmed here.
+        created_at_unix: {type: integer}
+        expires_at_unix: {type: integer}
+        tx_hash: {type: [string, "null"]}
+        ledger: {type: [integer, "null"]}
+        failure: {type: [string, "null"], enum: [transaction_failed, not_this_payment, null]}
     ApiDirectory:
       type: object
       required: [service, network, api_version, public_data, payment_execution_enabled, routes, notice]

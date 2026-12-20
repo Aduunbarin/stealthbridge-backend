@@ -55,7 +55,7 @@ Public, read-only (documented in `api/openapi.yaml`):
 
 Account routes (called by the frontend BFF, each request HMAC-signed for one account, method, path, body, fresh timestamp and single-use nonce; `src/account_auth.rs`):
 
-`/v1/account/profile`, `/v1/account/directory`, `/v1/account/beneficiaries`, `/v1/account/business-onboarding`, `/v1/account/team-invites`, `/v1/account/organizations/{id}/team`, `/v1/business/webhooks` (with `/test` and `/deliveries`), `/v1/business/api-credentials`, `/v1/account/sessions`, the fee relay `POST /v1/account/smart-accounts/oz/relay`, and the hidden-sender relay `/v1/relay/private/{lease,sign,release}`.
+`/v1/account/profile`, `/v1/account/directory`, `/v1/account/beneficiaries`, `/v1/account/business-onboarding`, `/v1/account/team-invites`, `/v1/account/organizations/{id}/team`, `/v1/business/webhooks` (with `/test` and `/deliveries`), `/v1/business/api-credentials`, `/v1/business/payouts`, `/v1/account/anchor-transfers`, `/v1/account/sessions`, the fee relay `POST /v1/account/smart-accounts/oz/relay`, and the hidden-sender relay `/v1/relay/private/{lease,sign,release}`.
 
 Also: `GET /v1/relay/private/status` (public), `POST /v1/relay/private/top-up` (scheduled monitor, Testnet only), `POST /v1/client-errors` (error reports without user data), and `/v1/history`, `/v1/history/health`, `/v1/history/archive` (Node functions in `api/`).
 

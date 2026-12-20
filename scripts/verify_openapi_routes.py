@@ -21,6 +21,8 @@ INTERNAL = {
     ("get", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
     ("post", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
     ("get", "/v1/relay/tokens/key"): "relay token key, read by the SDK",
+    ("get", "/internal/organizations/reviews"): "operator review queue, needs a reviewer token",
+    ("post", "/internal/organizations/reviews"): "operator decision, needs a reviewer token",
     ("post", "/v1/relay/private/top-up"): "scheduled Testnet top-up, needs a token",
     **{(m, p): BFF for p, methods in {
         "/v1/account/beneficiaries": "get put delete",
@@ -40,6 +42,8 @@ INTERNAL = {
         "/v1/business/webhooks/deliveries": "get",
         "/v1/business/webhooks/failed": "get post",
         "/v1/business/api-credentials": "get post delete",
+        "/v1/business/payouts": "get post",
+        "/v1/account/anchor-transfers": "get put",
     }.items() for m in methods.split()},
 }
 
