@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "api/openapi.yaml"
 METHOD = re.compile(r"^    (get|post|put|patch|delete):\s*$")
 ROUTE = re.compile(r"^  (/[^\s:]+):\s*$")
-ALLOWED = {"/health", "/ready", "/internal/metrics", "/v1/network",
+ALLOWED = {"/v1", "/v1/diagnostics", "/v1/diagnostics/features",
+           "/health", "/ready", "/internal/metrics", "/v1/network",
            "/v1/wallet/recipient/{address}", "/v1/wallet/classic-recipient/{address}",
            "/v1/transactions/{hash}", "/v1/history/health", "/v1/history",
            "/v1/relay/private/status", "/v1/client-errors"}
