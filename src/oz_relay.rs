@@ -961,14 +961,10 @@ pub async fn relay(
         return fail(code, status);
     }
     // Replay protection for the signed BFF request (one nonce, one submission).
-    let claimed = sqlx::query(
-        "INSERT INTO account_smart_account_payment_receipts(nonce,account_address) VALUES($1,$2) ON CONFLICT DO NOTHING",
-    )
-    .bind(nonce)
-    .bind(&account)
-    .execute(db)
-    .await;
-    if !matches!(claimed, Ok(r) if r.rows_affected() == 1) {
+    if !matches!(
+        crate::private_relay::claim_account_relay_nonce(db, nonce).await,
+        Ok(true)
+    ) {
         return fail("REPLAYED_REQUEST", StatusCode::CONFLICT);
     }
     let relayer_pub = key.verifying_key().to_bytes();

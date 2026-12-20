@@ -216,10 +216,44 @@ pub fn limits_ok(
     Ok(())
 }
 
+/// Stored in `account_smart_account_payment_receipts.account_address`, which is
+/// NOT NULL: the all-zero Stellar account, never the caller's.
+const NO_ACCOUNT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+/// Claims the nonce of one signed BFF request: `false` if it was used before.
+/// The row says nothing about who asked. A signed request is valid for 30
+/// seconds (`account_auth`), so claims are removed after an hour.
+pub async fn claim_account_relay_nonce(
+    db: &sqlx::PgPool,
+    nonce: uuid::Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM account_smart_account_payment_receipts WHERE recorded_at < now() - interval '1 hour'",
+    )
+    .execute(db)
+    .await?;
+    let claimed = sqlx::query(
+        "INSERT INTO account_smart_account_payment_receipts(nonce,account_address) VALUES($1,$2) ON CONFLICT DO NOTHING",
+    )
+    .bind(nonce)
+    .bind(NO_ACCOUNT)
+    .execute(db)
+    .await?;
+    Ok(claimed.rows_affected() == 1)
+}
+
+/// Retention: relay rows are only for limits and retries.
+async fn purge_jobs(db: &sqlx::PgPool) {
+    let _ =
+        sqlx::query("DELETE FROM private_relay_jobs WHERE created_at < now() - interval '2 days'")
+            .execute(db)
+            .await;
+}
+
 /// Counts one fee-sponsored account-relay submission (passkey or OpenZeppelin
 /// account) against the same hourly per-session and per-IP limits and the same
 /// daily budget as the hidden-sender relay, and records it. Rows hold day-keyed
-/// HMACs only. `Err` is the refusal code (HTTP 429) or `RELAY_UNAVAILABLE`.
+/// HMACs only, of the request's key too, so no other row can be matched to them. `Err` is the refusal code (HTTP 429) or `RELAY_UNAVAILABLE`.
 pub async fn admit_account_relay(
     db: &sqlx::PgPool,
     secret: &[u8],
@@ -261,12 +295,13 @@ pub async fn admit_account_relay(
     )
     .bind(&session)
     .bind(&ip)
-    .bind(idempotency_key)
+    .bind(day_hash(secret, day, idempotency_key))
     .bind(tx_hash)
     .bind(fee)
     .execute(db)
     .await
     .map_err(|_| "RELAY_UNAVAILABLE")?;
+    purge_jobs(db).await;
     Ok(())
 }
 
@@ -826,12 +861,7 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
             if inserted.is_err() {
                 return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
             }
-            // Retention: relay rows are only for limits and retries.
-            let _ = sqlx::query(
-                "DELETE FROM private_relay_jobs WHERE created_at < now() - interval '2 days'",
-            )
-            .execute(&ctx.db)
-            .await;
+            purge_jobs(&ctx.db).await;
         }
         Err(_) => return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE),
     }
