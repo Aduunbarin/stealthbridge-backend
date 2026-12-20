@@ -31,7 +31,7 @@
 //! `business_webhook_deliveries`. An owner's test event is sent once.
 //! The backend never sees private payments, so there are no payment events.
 
-use crate::server::AppState;
+use crate::{sealed, server::AppState};
 use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode},
@@ -40,10 +40,6 @@ use axum::{
 };
 use hmac::{Hmac, Mac};
 use reqwest::{redirect::Policy, Client};
-use ring::{
-    aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN},
-    rand::{SecureRandom, SystemRandom},
-};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -571,36 +567,12 @@ fn permanent(failure: &str) -> bool {
     )
 }
 
-/// Key and associated data for one queued body. The database holds neither.
-fn queue_key(state: &AppState) -> Option<LessSafeKey> {
-    let mut mac = HmacSha256::new_from_slice(state.account_bridge_secret.as_ref()?).ok()?;
-    mac.update(b"stealthbridge-webhook-queue-v1");
-    let key = UnboundKey::new(&AES_256_GCM, &mac.finalize().into_bytes()).ok()?;
-    Some(LessSafeKey::new(key))
-}
-fn queue_aad(organization: Uuid, webhook: Uuid, event: Uuid) -> Aad<Vec<u8>> {
-    Aad::from(
-        [organization, webhook, event]
-            .iter()
-            .flat_map(|id| *id.as_bytes())
-            .collect(),
-    )
-}
-
-/// AES-256-GCM: nonce, then ciphertext and tag.
-fn seal(key: &LessSafeKey, aad: Aad<Vec<u8>>, body: &[u8]) -> Option<Vec<u8>> {
-    let mut nonce = [0u8; NONCE_LEN];
-    SystemRandom::new().fill(&mut nonce).ok()?;
-    let mut sealed = body.to_vec();
-    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), aad, &mut sealed)
-        .ok()?;
-    Some([nonce.as_slice(), &sealed].concat())
-}
-fn unseal(key: &LessSafeKey, aad: Aad<Vec<u8>>, sealed: &[u8]) -> Option<Vec<u8>> {
-    let (nonce, body) = sealed.split_at_checked(NONCE_LEN)?;
-    let mut body = body.to_vec();
-    let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
-    Some(key.open_in_place(nonce, aad, &mut body).ok()?.to_vec())
+const SEAL: &str = "stealthbridge-webhook-queue-v1";
+fn queue_context(organization: Uuid, webhook: Uuid, event: Uuid) -> Vec<u8> {
+    [organization, webhook, event]
+        .iter()
+        .flat_map(|id| *id.as_bytes())
+        .collect()
 }
 
 async fn enqueue(
@@ -611,10 +583,10 @@ async fn enqueue(
     event: &Event,
     now: i64,
 ) {
-    let sealed = queue_key(state).and_then(|key| {
-        seal(
+    let sealed = sealed::key(state, SEAL).and_then(|key| {
+        sealed::seal(
             &key,
-            queue_aad(organization, webhook, event.id),
+            &queue_context(organization, webhook, event.id),
             &event.body,
         )
     });
@@ -706,8 +678,8 @@ where
     .bind(webhook)
     .fetch_one(pool)
     .await?;
-    let body = queue_key(state)
-        .and_then(|key| unseal(&key, queue_aad(organization, webhook, id), &sealed));
+    let body = sealed::key(state, SEAL)
+        .and_then(|key| sealed::unseal(&key, &queue_context(organization, webhook, id), &sealed));
     let refused = if !hook.try_get::<bool, _>("enabled")? {
         Some("endpoint_disabled")
     } else if body.is_none() {
@@ -888,22 +860,25 @@ mod tests {
         let key = |secret: &[u8]| {
             let mut state = AppState::without_db();
             state.account_bridge_secret = Some(Arc::new(secret.to_vec()));
-            queue_key(&state).unwrap()
+            sealed::key(&state, SEAL).unwrap()
         };
         let (org, hook, event) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let a = key(b"secure-ci-only-account-bridge-secret-0000000");
         let body = br#"{"account_address":"GTEST"}"#;
-        let sealed = seal(&a, queue_aad(org, hook, event), body).unwrap();
+        let sealed = sealed::seal(&a, &queue_context(org, hook, event), body).unwrap();
         assert!(!sealed.windows(5).any(|w| w == b"GTEST"));
-        assert_ne!(sealed, seal(&a, queue_aad(org, hook, event), body).unwrap());
+        assert_ne!(
+            sealed,
+            sealed::seal(&a, &queue_context(org, hook, event), body).unwrap()
+        );
         assert_eq!(
-            unseal(&a, queue_aad(org, hook, event), &sealed).unwrap(),
+            sealed::unseal(&a, &queue_context(org, hook, event), &sealed).unwrap(),
             body
         );
-        assert!(unseal(&a, queue_aad(hook, org, event), &sealed).is_none());
+        assert!(sealed::unseal(&a, &queue_context(hook, org, event), &sealed).is_none());
         let b = key(b"another-ci-only-account-bridge-secret-000000");
-        assert!(unseal(&b, queue_aad(org, hook, event), &sealed).is_none());
-        assert!(unseal(&a, queue_aad(org, hook, event), b"short").is_none());
+        assert!(sealed::unseal(&b, &queue_context(org, hook, event), &sealed).is_none());
+        assert!(sealed::unseal(&a, &queue_context(org, hook, event), b"short").is_none());
     }
 
     #[test]

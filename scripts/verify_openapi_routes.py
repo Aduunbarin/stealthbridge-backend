@@ -20,6 +20,7 @@ INTERNAL = {
     ("post", "/v1/history/archive"): "scheduled archive pass, needs the cron secret",
     ("get", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
     ("post", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
+    ("get", "/v1/relay/tokens/key"): "relay token key, read by the SDK",
     ("post", "/v1/relay/private/top-up"): "scheduled Testnet top-up, needs a token",
     **{(m, p): BFF for p, methods in {
         "/v1/account/beneficiaries": "get put delete",
@@ -31,6 +32,7 @@ INTERNAL = {
         "/v1/account/profile": "get patch",
         "/v1/account/smart-accounts/oz/relay": "post",
         "/v1/relay/private/lease": "post",
+        "/v1/relay/tokens/issue": "post",
         "/v1/relay/private/sign": "post",
         "/v1/relay/private/release": "post",
         "/v1/business/webhooks": "get put delete",

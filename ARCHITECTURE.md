@@ -65,7 +65,11 @@ Pays fees for an OpenZeppelin `stellar-accounts` passkey account and nothing els
 
 ## Hidden-sender relay (`src/private_relay.rs`)
 
-The pool makes every transaction's sender public. For private sends and withdrawals the device builds the transaction with one of our shared channel accounts as sender; this relay checks that it is exactly one `transact` on a locked pool and not a deposit, signs as that channel, and the device submits it. It can see which signed-in session asked, never keys or private amounts.
+The pool makes every transaction's sender public. For private sends and withdrawals the device builds the transaction with one of our shared channel accounts as sender; this relay checks that it is exactly one `transact` on a locked pool and not a deposit, signs as that channel, and the device submits it. It never sees keys or private amounts.
+
+## Relay tokens (`src/relay_tokens.rs`)
+
+Both relays take one blind-signed token (RFC 9474) per payment, sent by the page straight to this service without its session. A signed-in device gets tokens in batches; we sign them without seeing them, so a spent token can't be traced to who asked for it. Signing keys last a week and are sealed in the database. A token spent on a lease is spent only if a channel was free; the secret lease token then covers signing and release. What remains visible is in [PRIVACY-MODEL.md](PRIVACY-MODEL.md).
 
 ## Database
 

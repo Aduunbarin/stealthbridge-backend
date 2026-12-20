@@ -1099,6 +1099,18 @@ async fn public_status_cors(request: Request<Body>, next: Next) -> Response {
     response
 }
 
+/// A relay refusal is `{"error": "<CODE>"}` with a fixed code the SDK acts on
+/// (spent token, busy, refused). Anything else is not passed on.
+fn relay_refusal(body: &[u8]) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let code = value.get("error")?.as_str()?;
+    let fixed = (1..=48).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    fixed.then(|| serde_json::json!({ "success": false, "error": code, "errorCode": code }))
+}
+
 async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let response = next.run(request).await;
@@ -1110,6 +1122,8 @@ async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
         // fixed codes and public identifiers: readiness, and relayed
         // smart-account deployments (whose on-chain tx hash must survive a
         // failure to record it).
+        let relay = path.starts_with("/v1/relay/") || path == crate::oz_relay::PATH;
+        let mut refusal = None;
         let details = if (path == "/ready" && status == StatusCode::SERVICE_UNAVAILABLE)
             || path == "/v1/account/smart-accounts/deployments"
             || path == "/v1/account/smart-accounts/payments"
@@ -1121,6 +1135,10 @@ async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         } else {
+            if relay {
+                let bytes = to_bytes(body, 4 * 1024).await.unwrap_or_default();
+                refusal = relay_refusal(&bytes);
+            }
             None
         };
         let (code, message) = safe_error(status);
@@ -1129,7 +1147,11 @@ async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
             trace_id: trace_id.clone(),
             details,
         };
-        let payload = serde_json::to_vec(&envelope).unwrap_or_else(|_| b"{}".to_vec());
+        let payload = match &refusal {
+            Some(refusal) => serde_json::to_vec(refusal),
+            None => serde_json::to_vec(&envelope),
+        }
+        .unwrap_or_else(|_| b"{}".to_vec());
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.remove(header::CONTENT_ENCODING);
         parts.headers.insert(
@@ -1300,22 +1322,41 @@ pub fn router(state: AppState) -> Router {
         .route(
             crate::private_relay::LEASE_PATH,
             axum::routing::post(crate::private_relay::lease)
-                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+                .options(crate::relay_tokens::preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(1024))
+                .layer(from_fn(crate::relay_tokens::cors)),
         )
         .route(
             crate::private_relay::SIGN_PATH,
             axum::routing::post(crate::private_relay::sign)
-                .layer(axum::extract::DefaultBodyLimit::max(131_072)),
+                .options(crate::relay_tokens::preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(131_072))
+                .layer(from_fn(crate::relay_tokens::cors)),
         )
         .route(
             crate::private_relay::RELEASE_PATH,
             axum::routing::post(crate::private_relay::release)
-                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+                .options(crate::relay_tokens::preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(1024))
+                .layer(from_fn(crate::relay_tokens::cors)),
         )
         .route(
             crate::oz_relay::PATH,
             axum::routing::post(crate::oz_relay::relay)
-                .layer(axum::extract::DefaultBodyLimit::max(131_072)),
+                .options(crate::relay_tokens::preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(131_072))
+                .layer(from_fn(crate::relay_tokens::cors)),
+        )
+        .route(
+            crate::relay_tokens::KEY_PATH,
+            get(crate::relay_tokens::key)
+                .options(crate::relay_tokens::preflight)
+                .layer(from_fn(crate::relay_tokens::cors)),
+        )
+        .route(
+            crate::relay_tokens::ISSUE_PATH,
+            axum::routing::post(crate::relay_tokens::issue)
+                .layer(axum::extract::DefaultBodyLimit::max(16_384)),
         )
         .route(
             "/v1/business/webhooks",
