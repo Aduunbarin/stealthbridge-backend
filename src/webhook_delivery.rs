@@ -78,8 +78,25 @@ pub fn valid_event_list(raw: &str) -> bool {
             .all(|(i, n)| !names[..i].contains(n))
 }
 
+/// `*` as the database keeps it: the column refuses fewer than 3 characters.
+const STORED_ALL: &str = "all";
+pub fn stored_events(list: &str) -> &str {
+    if list == "*" {
+        STORED_ALL
+    } else {
+        list
+    }
+}
+pub fn shown_events(stored: &str) -> &str {
+    if stored == STORED_ALL {
+        "*"
+    } else {
+        stored
+    }
+}
+
 fn subscribed(list: &str, event: &str) -> bool {
-    list == "*" || list.split(',').any(|n| n == event)
+    shown_events(list) == "*" || list.split(',').any(|n| n == event)
 }
 
 /// The endpoint's signing secret, or None without a bridge secret.

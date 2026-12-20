@@ -208,7 +208,11 @@ pub async fn list_webhooks(
             id: row.try_get("id").unwrap_or_default(),
             organization_id: row.try_get("organization_id").unwrap_or_default(),
             endpoint_url: row.try_get("endpoint_url").unwrap_or_default(),
-            subscribed_events: row.try_get("subscribed_events").unwrap_or_default(),
+            subscribed_events: crate::webhook_delivery::shown_events(
+                &row.try_get::<String, _>("subscribed_events")
+                    .unwrap_or_default(),
+            )
+            .to_owned(),
             secret_prefix: row.try_get("secret_prefix").unwrap_or_default(),
             enabled: row.try_get("enabled").unwrap_or(true),
             created_by: row.try_get("created_by").unwrap_or_default(),
@@ -299,7 +303,9 @@ pub async fn upsert_webhook(
     .bind(payload.organization_id)
     .bind(payload.id)
     .bind(&payload.endpoint_url)
-    .bind(&payload.subscribed_events)
+    .bind(crate::webhook_delivery::stored_events(
+        &payload.subscribed_events,
+    ))
     .bind(&prefix)
     .bind(&secret_sha256)
     .bind(payload.enabled)

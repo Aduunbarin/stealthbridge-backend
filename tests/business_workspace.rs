@@ -639,6 +639,17 @@ async fn webhooks_are_signed_delivered_and_every_attempt_is_recorded() {
             .status(),
         403
     );
+    // "All events" is saved and listed as `*` (it used to fail with 503: the
+    // column refuses fewer than 3 characters).
+    let res = api.ops(Method::PUT, HOOKS, &owner, save("*")).await;
+    assert_eq!(res.status(), 200);
+    let listed: Value = api
+        .ops_get(HOOKS, &format!("?organization_id={org}"), &owner)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["items"][0]["subscribed_events"], "*");
     let res = api
         .ops(
             Method::PUT,
