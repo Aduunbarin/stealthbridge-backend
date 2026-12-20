@@ -1,0 +1,26 @@
+name: Webhook retries
+# Sends due webhook events again (/v1/jobs/webhook-retries): every 15 minutes,
+# bounded per run. Vercel Cron (Hobby) also calls it once a day.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: webhook-retries
+  cancel-in-progress: false
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retry due events
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o out.json -w '%{http_code}' --max-time 60 -X POST \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            https://stealthbridge-backend.vercel.app/v1/jobs/webhook-retries)
+          echo "HTTP $code"; cat out.json; echo
+          [ "$code" = 200 ]

@@ -18,6 +18,8 @@ INTERNAL = {
     ("get", "/v1/history"): "answers 405; the history JSON-RPC is POST",
     ("get", "/v1/history/archive"): "scheduled archive pass, needs the cron secret",
     ("post", "/v1/history/archive"): "scheduled archive pass, needs the cron secret",
+    ("get", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
+    ("post", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
     ("post", "/v1/relay/private/top-up"): "scheduled Testnet top-up, needs a token",
     **{(m, p): BFF for p, methods in {
         "/v1/account/beneficiaries": "get put delete",
@@ -34,6 +36,7 @@ INTERNAL = {
         "/v1/business/webhooks": "get put delete",
         "/v1/business/webhooks/test": "post",
         "/v1/business/webhooks/deliveries": "get",
+        "/v1/business/webhooks/failed": "get post",
         "/v1/business/api-credentials": "get post delete",
     }.items() for m in methods.split()},
 }

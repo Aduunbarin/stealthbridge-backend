@@ -119,6 +119,7 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `/v1/business/webhooks` | GET, PUT, DELETE | Organisation webhook endpoints (HTTPS, no private hosts); signing secret shown once |
 | `/v1/business/webhooks/test` | POST | Send a signed `webhook.test` event to one endpoint now |
 | `/v1/business/webhooks/deliveries` | GET | Latest delivery attempts for one endpoint |
+| `/v1/business/webhooks/failed` | GET, POST | Events not delivered yet, waiting for a retry or dead-lettered (owners and admins); send one again now |
 | `/v1/business/api-credentials` | GET, POST, DELETE | Issue and revoke API credentials; only a SHA-256 hash is stored |
 | `/v1/account/smart-accounts/oz/relay` | POST | Fee relay for OpenZeppelin passkey accounts |
 
@@ -169,6 +170,12 @@ The required set is the migrations compiled into the binary (`sqlx::migrate!`), 
 | `unavailable` | Not reachable or didn't answer within 2 s |
 | `not-configured` | No `DATABASE_URL` |
 
+### Webhook retries
+
+A failed delivery (timeout, connection error, non-2xx answer) is retried up to 8 attempts in all: after 15 minutes, then doubling to 8 hours, each delay spread by 20% either way, about a day in total. Then the event is dead-lettered with its last error and kept for 30 days. Errors only the owner can fix (invalid or private address, endpoint switched off, changed signing secret) are dead-lettered at once. A scheduled job, `/v1/jobs/webhook-retries`, runs every 15 minutes, so a retry can be that much later than planned.
+
+Delivery is **at least once**: a retry has the same body and `x-stealthbridge-delivery` id with a new `x-stealthbridge-signature`. Receivers should ignore ids they have already handled. Test events are sent once.
+
 ## Database and migrations
 
 PostgreSQL 16 (Neon in production). Remote connections must use TLS; plaintext is accepted only for `localhost`.
@@ -208,7 +215,7 @@ Point the [frontend](https://github.com/stealthbridge-labs/stealthbridge-fronten
 | `DATABASE_URL` | for account features | PostgreSQL, TLS for remote hosts |
 | `STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET` | for account routes | HMAC secret shared with the BFF (≥ 32 bytes) |
 | `STEALTHBRIDGE_RELAYER_SECRET` | no | Fee-payer key for the relay; never returned or logged |
-| `CRON_SECRET` | for scheduled jobs | Bearer secret (≥ 32 bytes) for `/v1/history/archive` and `POST /v1/relay/private/top-up` (Testnet only: tops up every relay channel under 100 XLM from Friendbot, answers counts only; refuses any other `STEALTHBRIDGE_NETWORK`) |
+| `CRON_SECRET` | for scheduled jobs | Bearer secret (≥ 32 bytes) for `/v1/history/archive`, `/v1/jobs/webhook-retries` and `POST /v1/relay/private/top-up` (Testnet only: tops up every relay channel under 100 XLM from Friendbot, answers counts only; refuses any other `STEALTHBRIDGE_NETWORK`) |
 | `STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED` | no | Saved recipients (public addresses; stays off until recipients are shielded addresses) |
 | `STEALTHBRIDGE_METRICS_TOKEN` | no | Bearer token for `/internal/metrics` |
 | `STEALTHBRIDGE_RPC_READS_PER_MINUTE` | no | Per-client RPC read limit (default 60, max 120) |
