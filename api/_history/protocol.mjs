@@ -168,6 +168,28 @@ export const CORS = {
 const BASE = { ...CORS, "cache-control": "no-store", "x-content-type-options": "nosniff" };
 const MAX_BODY = 65_536;
 
+// Bound the request in bytes before decoding, including chunked requests.
+async function readBody(request) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const bytes = new Uint8Array(MAX_BODY);
+  let used = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return new TextDecoder().decode(bytes.subarray(0, used));
+      if (value.byteLength > MAX_BODY - used) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      bytes.set(value, used);
+      used += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export const json = (status, body, extra = {}) =>
   new Response(JSON.stringify(body), { status, headers: { ...BASE, "content-type": "application/json", ...extra } });
 
@@ -175,8 +197,8 @@ export const json = (status, body, extra = {}) =>
 export async function serveHttp(request, rpc) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: BASE });
   if (request.method !== "POST") return json(405, { code: "METHOD_NOT_ALLOWED" }, { allow: "POST, OPTIONS" });
-  const raw = await request.text();
-  if (raw.length > MAX_BODY) return json(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large" } });
+  const raw = await readBody(request);
+  if (raw === null) return json(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large" } });
   let body;
   try { body = JSON.parse(raw); } catch { return json(200, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
   return json(200, await rpc.handle(body));
