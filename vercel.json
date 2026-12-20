@@ -18,6 +18,10 @@
     {
       "path": "/v1/history/archive",
       "schedule": "17 4 * * *"
+    },
+    {
+      "path": "/v1/jobs/webhook-retries",
+      "schedule": "47 4 * * *"
     }
   ],
   "rewrites": [

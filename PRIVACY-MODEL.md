@@ -8,6 +8,7 @@ The canonical model, what a private payment hides and what stays public, is in t
 - Organisations, memberships, roles, invitations.
 - Saved recipients: a label and a Stellar address.
 - Business webhook endpoints and hashed API credentials.
+- Webhook events not delivered yet: the body (a team or API-credential change, never a payment) encrypted with a key that is not in the database. Deleted on delivery, or 30 days after the event once retries end.
 - Single-use nonces that stop replayed requests.
 
 ## Never received or stored

@@ -1334,6 +1334,18 @@ pub fn router(state: AppState) -> Router {
             get(crate::account_operations::list_webhook_deliveries),
         )
         .route(
+            "/v1/business/webhooks/failed",
+            get(crate::account_operations::list_failed_webhooks)
+                .post(crate::account_operations::redeliver_webhook)
+                .layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
+        .route(
+            crate::webhook_delivery::RETRY_PATH,
+            get(crate::webhook_delivery::retry_job)
+                .post(crate::webhook_delivery::retry_job)
+                .layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
             "/v1/business/api-credentials",
             get(crate::account_operations::list_api_credentials)
                 .post(crate::account_operations::issue_api_credential)

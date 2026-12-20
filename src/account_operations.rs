@@ -208,7 +208,11 @@ pub async fn list_webhooks(
             id: row.try_get("id").unwrap_or_default(),
             organization_id: row.try_get("organization_id").unwrap_or_default(),
             endpoint_url: row.try_get("endpoint_url").unwrap_or_default(),
-            subscribed_events: row.try_get("subscribed_events").unwrap_or_default(),
+            subscribed_events: crate::webhook_delivery::shown_events(
+                &row.try_get::<String, _>("subscribed_events")
+                    .unwrap_or_default(),
+            )
+            .to_owned(),
             secret_prefix: row.try_get("secret_prefix").unwrap_or_default(),
             enabled: row.try_get("enabled").unwrap_or(true),
             created_by: row.try_get("created_by").unwrap_or_default(),
@@ -299,7 +303,9 @@ pub async fn upsert_webhook(
     .bind(payload.organization_id)
     .bind(payload.id)
     .bind(&payload.endpoint_url)
-    .bind(&payload.subscribed_events)
+    .bind(crate::webhook_delivery::stored_events(
+        &payload.subscribed_events,
+    ))
     .bind(&prefix)
     .bind(&secret_sha256)
     .bind(payload.enabled)
@@ -752,7 +758,7 @@ pub async fn list_webhook_deliveries(
         return StatusCode::FORBIDDEN.into_response();
     }
     let rows = sqlx::query(
-        "SELECT id, event_id, event_type, status, http_status, failure, duration_ms, attempted_at_unix
+        "SELECT id, event_id, event_type, status, http_status, failure, duration_ms, attempted_at_unix, attempt
          FROM business_webhook_deliveries WHERE organization_id = $1 AND webhook_id = $2
          ORDER BY attempted_at_unix DESC, id LIMIT 50",
     )
@@ -776,6 +782,7 @@ pub async fn list_webhook_deliveries(
                 "failure": row.try_get::<Option<String>, _>("failure").unwrap_or(None),
                 "duration_ms": row.try_get::<i32, _>("duration_ms").unwrap_or(0),
                 "attempted_at_unix": row.try_get::<i64, _>("attempted_at_unix").unwrap_or(0),
+                "attempt": row.try_get::<i16, _>("attempt").unwrap_or(1),
             })
         })
         .collect();
@@ -790,6 +797,153 @@ pub async fn list_webhook_deliveries(
         })),
     )
         .into_response()
+}
+
+const WH_FAILED_PATH: &str = "/v1/business/webhooks/failed";
+
+/// GET /v1/business/webhooks/failed?organization_id=…: events not delivered
+/// yet, waiting for a retry or dead-lettered (owner/admin). Never the body or
+/// the endpoint's URL.
+pub async fn list_failed_webhooks(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<OrgQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((account, _)) = authorize_account_request(
+        &headers,
+        &state,
+        "GET",
+        &[],
+        now_unix(),
+        WH_DOMAIN,
+        WH_FAILED_PATH,
+    ) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(db) = state.db.as_ref() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some((role, _))) = resolve_org_role(db, &account, query.organization_id).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !matches!(role.as_str(), "owner" | "admin") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Events on their first attempt right now have not failed.
+    let Ok(rows) = sqlx::query(
+        "SELECT webhook_id,event_id,event_type,state,attempts,last_failure,last_http_status,next_attempt_at_unix,created_at_unix
+         FROM business_webhook_queue WHERE organization_id=$1 AND last_failure IS NOT NULL
+         ORDER BY created_at_unix DESC, event_id LIMIT 50",
+    )
+    .bind(query.organization_id)
+    .fetch_all(db)
+    .await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let state: String = row.try_get("state").unwrap_or_default();
+            let next: i64 = row.try_get("next_attempt_at_unix").unwrap_or(0);
+            serde_json::json!({
+                "webhook_id": row.try_get::<Uuid, _>("webhook_id").unwrap_or_default(),
+                "event_id": row.try_get::<Uuid, _>("event_id").unwrap_or_default(),
+                "event_type": row.try_get::<String, _>("event_type").unwrap_or_default(),
+                "attempts": row.try_get::<i16, _>("attempts").unwrap_or(0),
+                "last_failure": row.try_get::<Option<String>, _>("last_failure").unwrap_or(None),
+                "last_http_status": row.try_get::<Option<i16>, _>("last_http_status").unwrap_or(None),
+                "next_attempt_at_unix": (state == "pending").then_some(next),
+                "created_at_unix": row.try_get::<i64, _>("created_at_unix").unwrap_or(0),
+                "state": state,
+            })
+        })
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({
+            "schema_version": 1,
+            "organization_id": query.organization_id,
+            "max_attempts": crate::webhook_delivery::MAX_ATTEMPTS,
+            "items": items,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Redeliver {
+    organization_id: Uuid,
+    webhook_id: Uuid,
+    event_id: Uuid,
+}
+
+/// POST /v1/business/webhooks/failed: owner/admin sends one undelivered event
+/// again now.
+pub async fn redeliver_webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some((account, Some(nonce))) = authorize_account_request(
+        &headers,
+        &state,
+        "POST",
+        &body,
+        now_unix(),
+        WH_DOMAIN,
+        WH_FAILED_PATH,
+    ) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(payload) = serde_json::from_slice::<Redeliver>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(db) = state.db.as_ref() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some((role, _))) = resolve_org_role(db, &account, payload.organization_id).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !matches!(role.as_str(), "owner" | "admin") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(mut tx) = db.begin().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(true) = claim_nonce(
+        &mut tx,
+        "business_webhook_receipts",
+        nonce,
+        &account,
+        "POST",
+    )
+    .await
+    else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match crate::webhook_delivery::redeliver(
+        db,
+        &state,
+        payload.organization_id,
+        payload.webhook_id,
+        payload.event_id,
+        crate::webhook_delivery::send_public,
+    )
+    .await
+    {
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Some((delivery, state))) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(serde_json::json!({ "schema_version": 1, "delivery": delivery, "state": state })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
