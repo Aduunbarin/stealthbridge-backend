@@ -246,6 +246,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 python3 scripts/validate_migrations.py
 python3 scripts/verify_readonly_openapi.py
+python3 scripts/verify_openapi_routes.py
 for t in scripts/test_*.py; do python3 -m unittest $t; done
 ```
 

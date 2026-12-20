@@ -25,6 +25,36 @@ paths:
           description: Both external read dependencies available; payments stay disabled
           content: {application/json: {schema: {$ref: "#/components/schemas/Readiness"}}}
         "503": {$ref: "#/components/responses/ApiError"}
+  /v1:
+    get:
+      operationId: apiDirectory
+      summary: Public routes and the network this deployment serves
+      responses:
+        "200":
+          description: Route directory
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApiDirectory"}
+  /v1/diagnostics:
+    get:
+      operationId: dependencyDiagnostics
+      summary: Live state of Stellar RPC and the database; never payment readiness
+      responses:
+        "200":
+          description: Observed dependency state, also when a dependency is down
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DependencyDiagnostic"}
+  /v1/diagnostics/features:
+    get:
+      operationId: featureReadiness
+      summary: Which optional features this deployment can run
+      responses:
+        "200":
+          description: Observed feature state
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/FeatureReadiness"}
   /internal/metrics:
     get:
       operationId: internalMetrics
@@ -179,6 +209,46 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorEnvelope"}
   schemas:
+    ApiDirectory:
+      type: object
+      required: [service, network, api_version, public_data, payment_execution_enabled, routes, notice]
+      properties:
+        service: {type: string, const: stealthbridge-backend}
+        network: {type: string, const: testnet}
+        api_version: {type: string, const: v1}
+        public_data: {type: string, const: read-only}
+        payment_execution_enabled: {type: boolean, const: false}
+        routes: {type: object, additionalProperties: {type: string}, description: Route name to path}
+        notice: {type: string}
+    DependencyDiagnostic:
+      type: object
+      required: [schema_version, network, source, observed_at_unix, rpc, database, read_only_ready, payment_execution_enabled, privacy_verified, fiat_payouts_enabled]
+      properties:
+        schema_version: {type: integer, const: 1}
+        network: {type: string, const: testnet}
+        source: {type: string, const: live-backend-probes}
+        observed_at_unix: {type: integer}
+        rpc: {type: string, enum: [connected, unavailable]}
+        database: {type: string, enum: [ready, schema-incomplete, unreachable, not-configured]}
+        read_only_ready: {type: boolean}
+        payment_execution_enabled: {type: boolean, const: false}
+        privacy_verified: {type: boolean, const: false}
+        fiat_payouts_enabled: {type: boolean, const: false}
+    FeatureReadiness:
+      type: object
+      required: [schema_version, network, observed_at_unix, features]
+      properties:
+        schema_version: {type: integer, const: 2}
+        network: {type: string, const: testnet}
+        observed_at_unix: {type: integer}
+        features: {$ref: "#/components/schemas/Features"}
+    Features:
+      type: object
+      required: [account_beneficiaries, relay, private_payments]
+      properties:
+        account_beneficiaries: {type: string, enum: [active, disabled, schema-missing, database-unavailable]}
+        relay: {type: string, enum: [configured, not-configured]}
+        private_payments: {type: string, enum: [testnet, unavailable], description: Runs on the customer's device; never a mainnet claim}
     HistoryHealth:
       type: object
       required: [ready, archivedTip, rpcOldest, lagLedgers]
