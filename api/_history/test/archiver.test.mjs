@@ -1,3 +1,4 @@
+import { CUTOFF_LEDGERS, HANDOFF_MARGIN } from "../protocol.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -174,4 +175,21 @@ test("the archiver's RPC source fails over, sticks, and never uses another netwo
   // A JSON-RPC error is an answer, not a reason to fail over.
   const erroring = createRpcSource({ urls: ["https://a", "https://b"], tries: 1, fetchImpl: async (url, init) => JSON.parse(init.body).method === "getNetwork" ? Response.json({ result: { passphrase: PASS } }) : Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "bad" } }) });
   await assert.rejects(erroring.health(), /-32602/);
+});
+
+test("health checks actual RPC retention without weakening the age margin", async () => {
+  const now = 1_800_000_000_000;
+  const tip = 6_231_000;
+  const state = { archivedThrough: tip, ready: true, rpcOldest: tip - 120_000, rpcLatest: tip, updatedAt: now };
+  const store = memoryStore({ state });
+  const read = (oldestLedger, latestLedger = tip, elapsed = 0) => healthOf({
+    store, rpc: { health: async () => ({ oldestLedger, latestLedger }) }, now: () => now + elapsed,
+  });
+  const boundary = tip - CUTOFF_LEDGERS - HANDOFF_MARGIN;
+  assert.equal((await read(boundary)).ready, true);
+  assert.equal((await read(boundary + 1)).ready, false);
+  assert.equal((await read(state.rpcOldest, tip, 48 * 3_600_000)).ready, false);
+  assert.equal((await read(state.rpcOldest, tip - 1)).lagLedgers, null);
+  assert.deepEqual(await read(tip + 1), { ready: true, archivedTip: tip, rpcOldest: state.rpcOldest, lagLedgers: 0 });
+  assert.equal((await read("bad")).rpcOldest, state.rpcOldest);
 });
