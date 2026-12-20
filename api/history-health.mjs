@@ -16,7 +16,7 @@ export async function healthOf({ store, rpc, now = Date.now }) {
   } catch { /* keep the archiver's last observation */ }
   const archivedTip = state ? state.archivedThrough : null;
   return {
-    ready: servable(state, now()),
+    ready: servable(state, now(), rpcOldest),
     archivedTip,
     rpcOldest,
     lagLedgers: archivedTip != null && rpcLatest != null ? rpcLatest - archivedTip : null,

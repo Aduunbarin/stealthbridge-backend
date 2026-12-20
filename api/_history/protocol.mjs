@@ -76,10 +76,13 @@ const isContractFilter = (filters) =>
  * RPC's window, estimated from the RPC's oldest ledger at the last archive
  * run plus the ledgers closed since.
  */
-export function servable(state, now) {
+export function servable(state, now, observedOldest = null) {
   if (!state || !state.ready || !state.archivedThrough) return false;
   const elapsed = Math.max(0, now - state.updatedAt);
-  const rpcOldestNow = (state.rpcOldest ?? 0) + Math.ceil(elapsed / LEDGER_MS);
+  // A shorter live retention window can invalidate an otherwise fresh
+  // archive. A lagging RPC must never relax the original safety margin.
+  const estimate = (state.rpcOldest ?? 0) + Math.ceil(elapsed / LEDGER_MS);
+  const rpcOldestNow = Math.max(estimate, observedOldest ?? 0);
   return state.archivedThrough - CUTOFF_LEDGERS >= rpcOldestNow + HANDOFF_MARGIN;
 }
 
