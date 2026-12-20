@@ -165,3 +165,37 @@ test("HTTP: CORS preflight, POST JSON-RPC with no-store, parse errors, 405, 413"
   assert.equal((await serveHttp(new Request("https://h/v1/history"), rpc)).status, 405);
   assert.equal((await serveHttp(new Request("https://h/v1/history", { method: "POST", body: "x".repeat(70_000) }), rpc)).status, 413);
 });
+
+test("HTTP limits bytes, including a split UTF-8 character at the exact limit", async () => {
+  const rpc = { handle: async (input) => ({ length: input.length }) };
+  const post = (body) => serveHttp(new Request("https://h/v1/history", { method: "POST", body, duplex: "half" }), rpc);
+  const bytes = new TextEncoder().encode(JSON.stringify("é".repeat(32_767)));
+  assert.equal(bytes.length, 65_536);
+  const exact = await post(new ReadableStream({ start(c) {
+    c.enqueue(bytes.subarray(0, 2));
+    c.enqueue(bytes.subarray(2));
+    c.close();
+  } }));
+  assert.deepEqual(await exact.json(), { length: 32_767 });
+  const large = await post(JSON.stringify("é".repeat(32_768)));
+  assert.equal(large.status, 413);
+  assert.equal((await large.json()).error.code, -32600);
+});
+
+test("HTTP cancels excess chunks and handles an interrupted upload without dispatch", async () => {
+  let cancelled = false;
+  const rpc = { handle: () => assert.fail("unexpected dispatch") };
+  const post = (source) => serveHttp(new Request("https://h/v1/history", {
+    method: "POST", body: new ReadableStream(source), duplex: "half",
+  }), rpc);
+  const large = await post({
+    start(c) { c.enqueue(new Uint8Array(65_536)); c.enqueue(Uint8Array.of(1)); },
+    cancel() { cancelled = true; },
+  });
+  assert.equal(large.status, 413);
+  assert.equal(cancelled, true);
+  const broken = await post({ start(c) { c.error(new Error("connection lost")); } });
+  assert.equal(broken.status, 400);
+  assert.equal(broken.headers.get("cache-control"), "no-store");
+  assert.deepEqual((await broken.json()).error, { code: -32600, message: "Incomplete request" });
+});
