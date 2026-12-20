@@ -11,15 +11,20 @@ export async function healthOf({ store, rpc, now = Date.now }) {
   let rpcLatest = state?.rpcLatest ?? null;
   try {
     const h = await rpc.health();
-    rpcOldest = h.oldestLedger;
-    rpcLatest = h.latestLedger;
+    if (Number.isSafeInteger(h.oldestLedger) && h.oldestLedger > 0 &&
+        Number.isSafeInteger(h.latestLedger) && h.latestLedger >= h.oldestLedger) {
+      rpcOldest = h.oldestLedger;
+      rpcLatest = h.latestLedger;
+    }
   } catch { /* keep the archiver's last observation */ }
   const archivedTip = state ? state.archivedThrough : null;
+  // A lagging provider cannot tell us how far the archive is behind.
+  const comparable = archivedTip != null && rpcLatest != null && rpcLatest >= archivedTip;
   return {
     ready: servable(state, now(), rpcOldest),
     archivedTip,
     rpcOldest,
-    lagLedgers: archivedTip != null && rpcLatest != null ? rpcLatest - archivedTip : null,
+    lagLedgers: comparable ? rpcLatest - archivedTip : null,
   };
 }
 
