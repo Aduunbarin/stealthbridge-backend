@@ -121,6 +121,7 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `/v1/business/webhooks/deliveries` | GET | Latest delivery attempts for one endpoint |
 | `/v1/business/webhooks/failed` | GET, POST | Events not delivered yet, waiting for a retry or dead-lettered (owners and admins); send one again now |
 | `/v1/business/api-credentials` | GET, POST, DELETE | Issue and revoke API credentials; only a SHA-256 hash is stored |
+| `/v1/relay/tokens/issue` | POST | Blind-sign a batch of relay tokens for the signed-in account; `GET /v1/relay/tokens/key` is the public key |
 | `/v1/account/smart-accounts/oz/relay` | POST | Fee relay for OpenZeppelin passkey accounts |
 
 Errors use one envelope: `{"error":{"code":"…","message":"…"},"trace_id":"…"}` with stable codes (`INVALID_REQUEST`, `UNAUTHORIZED`, `NOT_FOUND`, `RATE_LIMITED`, `DEPENDENCY_UNAVAILABLE`, …). New codes are appended, never renumbered.

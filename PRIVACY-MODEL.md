@@ -41,6 +41,19 @@ What this service and the relay see when someone creates a passkey account, repl
 
 Replacing a passkey does not go through the relay: the recovery wallet submits it and pays. Restoring an account on a new device reads Stellar directly from the browser.
 
-**What we can still link.** The relay handles sponsorship and hidden-sender payments for a signed-in session, so while it runs we could tell which wallet submitted which transaction, and the secret would let us recompute the hashes above for two days. [#63](https://github.com/stealthbridge-labs/stealthbridge-backend/issues/63) replaces the session with tokens that can't be linked to it; until it ships, sponsorship is not unlinkable from us. The public can link a passkey account to its recovery wallet in any case: both are in the deployment on Stellar.
+## Relay access without a session
+
+The relay takes an anonymous token instead of the signed-in session, so that we can't tell who submitted a transaction. Tokens are blind signatures (RFC 9474): the device has random values signed without showing them to us, and later spends one per payment.
+
+| When | What this service sees | What it keeps |
+| --- | --- | --- |
+| A signed-in device asks for tokens | The wallet address, and blinded values that say nothing about the tokens | How many tokens an HMAC of the address, and one of the IP address, got that day. Deleted the next day |
+| A token is spent | The token and the transaction, with no session, cookie or address | A hash of the token, so that it works once, with no time beside it. Deleted with its key after at most two weeks |
+
+**What we can still see or guess.** The transaction itself, which is public on submission anyway. The time and IP address of each request, at the hosting platform: the same IP address asking for tokens and spending one right after is a strong hint, which is why tokens are fetched ahead of time. The crowd is everyone who was issued tokens with the same weekly key: with few users it is small.
+
+**During the changeover** the relay still accepts a signed-in session from app versions that don't send tokens. For those, we could tell which wallet submitted which transaction while it runs, and for two days from the hashes above.
+
+The public can link a passkey account to its recovery wallet in any case: both are in the deployment on Stellar.
 
 The planned event indexer will store only public pool events. It cannot decrypt notes.

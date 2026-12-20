@@ -64,6 +64,8 @@ pub const PRIVATE_POOLS: [&str; 3] = [
 pub const MAX_FEE: u32 = 20_000_000;
 pub const LEASE_SECS: i64 = 300;
 pub const MAX_PER_SESSION_HOUR: i64 = 30;
+/// Transactions one relay token may have signed: the payment and its rebuilds.
+pub const MAX_PER_LEASE: i64 = 4;
 pub const MAX_PER_IP_HOUR: i64 = 60;
 /// Default daily budget across all users, in stroops (1,000 XLM).
 pub const DEFAULT_DAILY_BUDGET: i64 = 10_000_000_000;
@@ -334,7 +336,33 @@ struct Ctx {
     ip: String,
     /// Whether the BFF named the client IP; without it only the session limit applies.
     ip_known: bool,
+    max_signatures: i64,
     passphrase: String,
+}
+
+enum Caller {
+    /// Signed in, through the BFF. Goes away once the app uses tokens.
+    Session(String),
+    /// No session: `lease` needs a relay token, and the secret lease token it
+    /// returns is all that `sign` and `release` go by. Holds that lease's name.
+    Anonymous(String),
+}
+
+/// Names a lease in stored rows without its secret.
+fn lease_name(lease_token: &str) -> String {
+    hex::encode(Sha256::digest(format!(
+        "private-relay-lease\n{lease_token}"
+    )))
+}
+
+fn anonymous_caller(headers: &HeaderMap, body: &[u8], path: &str) -> Option<Caller> {
+    if path == LEASE_PATH {
+        crate::relay_tokens::token_of(headers)?;
+        return Some(Caller::Anonymous(String::new()));
+    }
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let token = body.get("leaseToken")?.as_str()?;
+    Some(Caller::Anonymous(lease_name(token)))
 }
 
 async fn context(
@@ -344,10 +372,11 @@ async fn context(
     path: &str,
 ) -> Result<Ctx, Box<Response>> {
     let stamp = now();
-    let Some((account, Some(_nonce))) =
-        authorize_account_request(headers, state, "POST", body, stamp, DOMAIN, path)
-    else {
-        return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
+    let caller = match authorize_account_request(headers, state, "POST", body, stamp, DOMAIN, path)
+    {
+        Some((account, Some(_nonce))) => Caller::Session(account),
+        _ => anonymous_caller(headers, body, path)
+            .ok_or_else(|| Box::new(StatusCode::UNAUTHORIZED.into_response()))?,
     };
     let relayer = std::env::var("STEALTHBRIDGE_RELAYER_SECRET")
         .ok()
@@ -382,8 +411,24 @@ async fn context(
         .filter(|v| !v.is_empty() && v.len() <= 64);
     let ip_known = ip.is_some();
     let ip = ip.unwrap_or("unknown");
+    if let Caller::Anonymous(lease) = caller {
+        return Ok(Ctx {
+            db,
+            session: lease,
+            // Never kept for a caller without a session.
+            ip: String::new(),
+            ip_known: false,
+            max_signatures: MAX_PER_LEASE,
+            relayer,
+            passphrase,
+        });
+    }
+    let Caller::Session(account) = caller else {
+        unreachable!("returned above")
+    };
     Ok(Ctx {
         db,
+        max_signatures: MAX_PER_SESSION_HOUR,
         session: day_hash(&secret, day, &account),
         ip: day_hash(&secret, day, ip),
         ip_known,
@@ -407,6 +452,23 @@ pub async fn lease(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    // The token is spent only if a channel is leased (one transaction).
+    let anonymous = ctx.session.is_empty();
+    let session = if anonymous {
+        lease_name(&token)
+    } else {
+        ctx.session.clone()
+    };
+    let unavailable = || fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
+    let Ok(mut tx) = ctx.db.begin().await else {
+        return unavailable();
+    };
+    if anonymous {
+        let relay_token = crate::relay_tokens::token_of(&headers).unwrap_or_default();
+        if let Err((code, status)) = crate::relay_tokens::spend(&mut tx, relay_token, now()).await {
+            return fail(code, status);
+        }
+    }
     for i in 0..channel_count() {
         let key = channel_key(&ctx.relayer, i);
         let address = channel_address(&key);
@@ -420,12 +482,15 @@ pub async fn lease(
         )
         .bind(&address)
         .bind(&token)
-        .bind(&ctx.session)
+        .bind(&session)
         .bind(LEASE_SECS as f64)
-        .fetch_optional(&ctx.db)
+        .fetch_optional(&mut *tx)
         .await;
         match leased {
             Ok(Some(_)) => {
+                if tx.commit().await.is_err() {
+                    return unavailable();
+                }
                 if ctx.passphrase == relayer::TESTNET_PASSPHRASE {
                     if let Err(code) = ensure_funded(&state, &key, &ctx.passphrase).await {
                         return fail(code, StatusCode::BAD_GATEWAY);
@@ -438,7 +503,7 @@ pub async fn lease(
                     .into_response();
             }
             Ok(None) => continue,
-            Err(_) => return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE),
+            Err(_) => return unavailable(),
         }
     }
     fail("RELAY_BUSY", StatusCode::TOO_MANY_REQUESTS)
@@ -838,7 +903,8 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
                 return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
             };
             if let Err(code) = limits_ok(
-                c.get("s"),
+                // `limits_ok` refuses at MAX_PER_SESSION_HOUR.
+                c.get::<i64, _>("s") + MAX_PER_SESSION_HOUR - ctx.max_signatures,
                 if ctx.ip_known { c.get("i") } else { 0 },
                 c.get("b"),
                 fee,
