@@ -29,7 +29,8 @@
 //! `x-stealthbridge-delivery` id with a new signature, and receivers drop ids
 //! they have seen. Every attempt is recorded, without the payload, in
 //! `business_webhook_deliveries`. An owner's test event is sent once.
-//! The backend never sees private payments, so there are no payment events.
+//! The backend never sees inside a private payment. Payment events carry ids,
+//! a status and the public transaction hash; never a recipient or amount.
 
 use crate::{sealed, server::AppState};
 use axum::{
@@ -54,13 +55,16 @@ use uuid::Uuid;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Events an endpoint can subscribe to. `*` subscribes to all of them.
-pub const EVENTS: [&str; 6] = [
+pub const EVENTS: [&str; 9] = [
     "webhook.test",
     "team.member_joined",
     "team.member_role_changed",
     "team.member_removed",
     "api_credential.created",
     "api_credential.revoked",
+    "payout.status_changed",
+    "payment.status_changed",
+    "anchor_transfer.status_changed",
 ];
 const SECRET_DOMAIN: &str = "stealthbridge-webhook-signing-secret-v1";
 pub const SECRET_PREFIX: &str = "sbwh_test_";
@@ -817,7 +821,7 @@ where
     }
 }
 
-/// Scheduled job: GET (Vercel Cron) or POST (GitHub workflow) with
+/// Scheduled job, which first looks up submitted payments on the ledger: GET (Vercel Cron) or POST (GitHub workflow) with
 /// `Authorization: Bearer $CRON_SECRET`. Answers with counts only.
 pub const RETRY_PATH: &str = "/v1/jobs/webhook-retries";
 pub async fn retry_job(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -831,6 +835,10 @@ pub async fn retry_job(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let Some(pool) = state.db.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    use crate::pool_evidence::{check_due, Kind};
+    for kind in [Kind::Payout, Kind::Payment] {
+        let _ = check_due(pool, &state, kind, None, 20, now_unix()).await;
+    }
     match run_due(pool, &state, now_unix(), send_public).await {
         Ok(run) => ([(header::CACHE_CONTROL, "no-store")], Json(run)).into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),

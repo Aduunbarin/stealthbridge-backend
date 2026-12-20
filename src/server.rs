@@ -1393,6 +1393,39 @@ pub fn router(state: AppState) -> Router {
                 .delete(crate::account_operations::revoke_api_credential)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
+        .route(
+            crate::business_payouts::PATH,
+            get(crate::business_payouts::get_payouts)
+                .post(crate::business_payouts::post_payouts)
+                .layer(axum::extract::DefaultBodyLimit::max(262144)),
+        )
+        .route(
+            "/v1/payments",
+            get(crate::platform_payments::list_payments)
+                .post(crate::platform_payments::post_payment)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/v1/payments/{id}",
+            get(crate::platform_payments::get_payment),
+        )
+        .route(
+            "/v1/payments/{id}/transaction",
+            axum::routing::post(crate::platform_payments::post_transaction)
+                .layer(axum::extract::DefaultBodyLimit::max(256)),
+        )
+        .route(
+            crate::anchor_transfers::PATH,
+            get(crate::anchor_transfers::get_transfers)
+                .put(crate::anchor_transfers::put_transfer)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            crate::organization_review::PATH,
+            get(crate::organization_review::get_reviews)
+                .post(crate::organization_review::post_review)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/v1/transactions/{hash}", get(public_transaction))
         .layer(from_fn_with_state(
             Arc::clone(&state),

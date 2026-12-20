@@ -676,7 +676,7 @@ async fn webhooks_are_signed_delivered_and_every_attempt_is_recorded() {
         "team.member_role_changed,webhook.test"
     );
     assert!(!listed.to_string().contains(&secret));
-    assert_eq!(listed["supported_events"].as_array().unwrap().len(), 6);
+    assert_eq!(listed["supported_events"].as_array().unwrap().len(), 9);
     assert_eq!(api.ops_get(HOOKS, &query, &viewer).await.status(), 403);
 
     // The secret shown once is the one deliveries are signed with.
