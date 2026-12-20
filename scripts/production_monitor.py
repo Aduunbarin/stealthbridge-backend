@@ -18,7 +18,9 @@ from datetime import datetime, timezone
 
 BACKEND = "https://stealthbridge-backend.vercel.app"
 FRONTEND = "https://stealthbridge.vercel.app"
-MAX_LAG_LEDGERS = 1440  # about two hours of ledgers
+# About a day. GitHub often runs the hourly archive job only every 4 to 6 hours, and
+# Stellar's own RPC serves about a week, so nobody misses history before this.
+MAX_LAG_LEDGERS = 17_280
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

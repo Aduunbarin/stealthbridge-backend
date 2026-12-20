@@ -65,9 +65,9 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("relay", s["checks"][1]["detail"])
 
     def test_history_must_be_ready_and_within_the_lag_limit(self):
-        for body in ({**HISTORY_OK, "ready": False}, {**HISTORY_OK, "lagLedgers": 1440}, {**HISTORY_OK, "lagLedgers": None}):
+        for body in ({**HISTORY_OK, "ready": False}, {**HISTORY_OK, "lagLedgers": 17_280}, {**HISTORY_OK, "lagLedgers": None}):
             self.assertEqual(names(self.run_monitor({"/v1/history/health": J(200, body)})), {"history health"}, body)
-        self.assertTrue(self.run_monitor({"/v1/history/health": J(200, {**HISTORY_OK, "lagLedgers": 1439})})["ok"])
+        self.assertTrue(self.run_monitor({"/v1/history/health": J(200, {**HISTORY_OK, "lagLedgers": 17_279})})["ok"])
 
     def test_a_channel_below_threshold_or_spend_at_budget_fails(self):
         s = self.run_monitor({"/v1/relay/private/status": J(200, {**RELAY_OK, "channelsBelowThreshold": 2})})

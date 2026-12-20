@@ -7,7 +7,7 @@
 //!
 //! The endpoint is wire-compatible with `stellar/smart-account-kit`'s
 //! relayer-proxy `{func, auth}` mode, so the official kit can use StealthBridge
-//! as its `relayerUrl` (through the session-authenticated BFF). It mirrors that
+//! as its `relayerUrl` (with an anonymous relay token). It mirrors that
 //! proxy's fail-closed checks and is stricter in two places: the WebAuthn
 //! verifier must be the allowlisted one, and CAP-84 muxed contract addresses are
 //! refused wherever a plain contract is required.
@@ -18,7 +18,6 @@
 //! checks here bound what StealthBridge pays for: they are not ownership proofs.
 
 use crate::{
-    account_auth::authorize_account_request,
     relayer::{self, RelayError},
     server::AppState,
 };
@@ -45,7 +44,6 @@ use stellar_xdr::{
     TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
 };
 
-const DOMAIN: &str = "stealthbridge-oz-relay-v1";
 pub const PATH: &str = "/v1/account/smart-accounts/oz/relay";
 pub const MAX_AUTH_ENTRIES: usize = 8;
 const MAX_FIELD_BYTES: usize = 48 * 1024;
@@ -906,22 +904,15 @@ pub fn simulation_ok(sim: &Value, ceiling: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `POST /v1/account/smart-accounts/oz/relay`, called only by the BFF with a
-/// signed-in customer's HMAC. Body: the kit's `{func, auth}` (base64 XDR).
+/// `POST /v1/account/smart-accounts/oz/relay`, called by the app's page with
+/// one anonymous relay token. Body: the kit's `{func, auth}` (base64 XDR).
 pub async fn relay(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let stamp = now();
-    // A relay token, or (until the app uses tokens) a signed-in session.
-    let session = match (
-        crate::relay_tokens::token_of(&headers),
-        authorize_account_request(&headers, &state, "POST", &body, stamp, DOMAIN, PATH),
-    ) {
-        (Some(_), _) => None,
-        (None, Some((account, Some(nonce)))) => Some((account, nonce)),
-        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    let Some(token) = crate::relay_tokens::token_of(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let Some(key) = std::env::var("STEALTHBRIDGE_RELAYER_SECRET")
         .ok()
@@ -964,28 +955,15 @@ pub async fn relay(
     if let Err((code, status)) = confirm_on_chain(&state, &plan, &policy).await {
         return fail(code, status);
     }
-    // One token, or one signed BFF request, pays for one submission.
-    let (payer, request_key) = match session {
-        Some((account, nonce)) => {
-            if !matches!(
-                crate::private_relay::claim_account_relay_nonce(db, nonce).await,
-                Ok(true)
-            ) {
-                return fail("REPLAYED_REQUEST", StatusCode::CONFLICT);
-            }
-            (account, nonce.to_string())
-        }
-        None => {
-            let token = crate::relay_tokens::token_of(&headers).unwrap_or_default();
-            let Ok(mut conn) = db.acquire().await else {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            };
-            match crate::relay_tokens::spend(&mut conn, token, stamp).await {
-                Ok(hash) => (hash.clone(), hash),
-                Err((code, status)) => return fail(code, status),
-            }
-        }
+    // One token pays for one submission.
+    let Ok(mut conn) = db.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let token_hash = match crate::relay_tokens::spend(&mut conn, token, now()).await {
+        Ok(hash) => hash,
+        Err((code, status)) => return fail(code, status),
+    };
+    drop(conn);
     let relayer_pub = key.verifying_key().to_bytes();
     let Some(lock) = relayer::lock_relayer(db).await else {
         return fail("RELAYER_BUSY", StatusCode::SERVICE_UNAVAILABLE);
@@ -1026,19 +1004,12 @@ pub async fn relay(
         }
     };
     let hash = relayer::transaction_hash(&ready, &passphrase);
-    // Same hourly limits and daily budget as the hidden-sender relay.
-    let anonymous = crate::relay_tokens::token_of(&headers).is_some();
-    let client_ip = headers
-        .get("x-stealthbridge-client-ip")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !anonymous && !v.is_empty() && v.len() <= 64);
+    // Same daily budget as the hidden-sender relay.
     let secret = state.account_bridge_secret.clone().unwrap_or_default();
     if let Err(code) = crate::private_relay::admit_account_relay(
         db,
         secret.as_ref(),
-        &payer,
-        client_ip,
-        &format!("oz-relay:{request_key}"),
+        &token_hash,
         &hash,
         i64::from(ready.fee),
     )

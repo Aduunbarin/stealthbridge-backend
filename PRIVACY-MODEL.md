@@ -33,13 +33,12 @@ What this service and the relay see when someone creates a passkey account, repl
 
 | Data | Where it is seen | Why | Kept |
 | --- | --- | --- | --- |
-| Wallet address signed in with (the account's recovery wallet) | Every signed request from the app | To know which account is asking, and to require that this wallet authorised the deployment | Sessions: until a day after the session ends. Relay rows: never, only the hash below |
+| Wallet address signed in with (the account's recovery wallet) | Every signed request from the app | To know which account is asking, and to require that this wallet authorised the deployment | Sessions: until a day after the session ends. Relay rows: never |
 | Session id, and a label such as "Chrome on Linux" | Sign-in | The sessions list in Settings and "sign out everywhere". The label is all that is kept of the browser's user agent | Until a day after the session ends |
 | Credential id and public key of the passkey, recovery wallet, daily limits | Inside the deployment the relay pays for | To check that it is exactly the pinned account profile | Not stored or logged here. They are constructor arguments, so they are public on Stellar from then on |
 | Account address, pool, asset and amount of a deposit | Inside the deposit the relay pays for | To check that it is exactly a deposit into a locked pool | Not stored or logged here. Deposits are public on Stellar |
-| Transaction hash and fee of each sponsored transaction | The relay | Hourly limits and the daily budget | Two days (removed when the relay is next used) |
-| HMAC of the wallet address, of the IP address when the app passes it on, and of the request's nonce, under a server secret and the date | The relay | Hourly limits without storing the address or IP | Two days, beside the transaction hash |
-| Request nonce, with no account beside it | The relay | Stops a request being used twice | One hour (removed when the relay is next used) |
+| Transaction hash and fee of each sponsored transaction | The relay | The daily budget | Two days (removed when the relay is next used) |
+| HMAC of the spent relay token's hash, under a server secret and the date | The relay | One row per sponsored transaction, with no address or IP | Two days, beside the transaction hash |
 | Kind of request (deployment or deposit) and outcome | Logs | Operations | As long as the host keeps logs |
 | Error code, fixed message, page, app version, browser family, HMAC of the IP address | Error reports from the app | To find faults | 30 days |
 
@@ -55,8 +54,6 @@ The relay takes an anonymous token instead of the signed-in session, so that we 
 | A token is spent | The token and the transaction, with no session, cookie or address | A hash of the token, so that it works once, with no time beside it. Deleted with its key after at most two weeks |
 
 **What we can still see or guess.** The transaction itself, which is public on submission anyway. The time and IP address of each request, at the hosting platform: the same IP address asking for tokens and spending one right after is a strong hint, which is why tokens are fetched ahead of time. The crowd is everyone who was issued tokens with the same weekly key: with few users it is small.
-
-**During the changeover** the relay still accepts a signed-in session from app versions that don't send tokens. For those, we could tell which wallet submitted which transaction while it runs, and for two days from the hashes above.
 
 The public can link a passkey account to its recovery wallet in any case: both are in the deployment on Stellar.
 
