@@ -189,8 +189,7 @@ async fn payouts_need_a_second_person_and_move_one_way() {
             .is_err()
     );
     // It can be replaced only once it clearly didn't reach the ledger.
-    let other =
-        json!({"action":"submitted","organization_id":o,"id":ids[0],"tx_hash":"e".repeat(64)});
+    let other = json!({"action":"submitted","organization_id":o,"id":ids[0],"tx_hash":hex::encode(Sha256::digest(ids[1].as_bytes()))});
     assert_eq!(
         run(approver.clone(), NOW + 60, other.clone()).await,
         Err(PayoutError::Conflict)
